@@ -1,5 +1,7 @@
 # RiskDataApi — scanners count wallets, we trace who funded them
 
+[![TNT House Risk-Data API MCP connector](https://glama.ai/mcp/connectors/io.github.menantonio83-hue/tnt-house-risk-data-api/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.menantonio83-hue/tnt-house-risk-data-api)
+
 [![tnt-house MCP server](https://glama.ai/mcp/servers/menantonio83-hue/tnt-house/badges/card.svg)](https://glama.ai/mcp/servers/menantonio83-hue/tnt-house)
 
 [![MCP Marketplace](https://img.shields.io/badge/MCP%20Marketplace-Indexed-blueviolet)](https://getlulu.dev/mcps)
