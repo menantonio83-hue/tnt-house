@@ -244,7 +244,7 @@ export function toHandoffView(p: PaymentRecord): HandoffView {
   const now = Date.now();
 
   // 'partial' (underpaid, owner notified) is shown as not payable here.
-  let status: HandoffView['status'] = p.status === 'partial' ? 'expired' : p.status;
+  let status: HandoffView['status'] = p.status === 'partial' || p.status === 'needs_review' ? 'expired' : p.status;
   if (p.status === 'pending' && now > expiresAtMs) {
     status = 'expired';
   }

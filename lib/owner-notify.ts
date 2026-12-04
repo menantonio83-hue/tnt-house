@@ -1,3 +1,8 @@
+// Version 1.1 — lib/owner-notify.ts
+//
+// v1.1: optional dedupeKey (Redis, 7 days) so repeated cron runs do not
+// repeat the same alert.
+//
 // Version 1.0 — lib/owner-notify.ts
 //
 // Tells the owner about billing events: an invoice was created, a
@@ -13,6 +18,27 @@
 //
 // Never throws, never blocks a payment response. No API keys and no
 // full emails are ever put in a message.
+
+import { Redis } from '@upstash/redis';
+
+const redis =
+  process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN
+    ? new Redis({ url: process.env.KV_REST_API_URL, token: process.env.KV_REST_API_TOKEN })
+    : null;
+const DEDUPE_TTL_SECONDS = 7 * 24 * 3600;
+
+// True when this exact alert was already sent in the last 7 days. Fails
+// open (sends) if Redis is missing or down: a repeat is better than a
+// payment alert nobody sees.
+async function alreadySent(dedupeKey: string): Promise<boolean> {
+  if (!redis) return false;
+  try {
+    const ok = await redis.set(`owner-notify:${dedupeKey}`, '1', { nx: true, ex: DEDUPE_TTL_SECONDS });
+    return ok !== 'OK';
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_ADMIN_CHAT_ID = '-5051939937';
 
@@ -61,7 +87,11 @@ async function sendEmail(notice: OwnerNotice): Promise<void> {
   if (!res.ok) console.error('[owner-notify] email error:', res.status);
 }
 
-export async function notifyOwner(notice: OwnerNotice): Promise<void> {
+// dedupeKey: the cron re-sees the same payment every run, so alerts about
+// a specific transfer pass a key (e.g. "review:<invoice>:<signature>") and
+// are sent once.
+export async function notifyOwner(notice: OwnerNotice, dedupeKey?: string): Promise<void> {
+  if (dedupeKey && (await alreadySent(dedupeKey))) return;
   const results = await Promise.allSettled([sendTelegram(notice), sendEmail(notice)]);
   for (const r of results) {
     if (r.status === 'rejected') {

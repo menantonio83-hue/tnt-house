@@ -54,7 +54,7 @@ vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
   const custom = currentFetchHandler();
   if (custom) return custom(String(input), init);
   const url = String(input);
-  if (url.includes('helius.xyz')) return json([]);
+  if (url.includes('helius')) return json([]);
   if (url.includes('/verify')) return json({ isValid: true });
   if (url.includes('/settle')) return json({ success: true, transaction: 'settled-tx' });
   if (url.includes('resend.com')) return json({ id: 'email_fake' });

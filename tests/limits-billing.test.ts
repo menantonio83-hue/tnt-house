@@ -152,7 +152,7 @@ beforeEach(() => {
   settles = 0;
   heliusBody = [];
   setFetchHandler(async (url) => {
-    if (url.includes('helius.xyz')) {
+    if (url.includes('helius')) {
       return new Response(JSON.stringify(heliusBody), { status: 200 });
     }
     if (url.includes('/verify')) {

@@ -113,13 +113,18 @@ export interface HeliusPage {
   reason?: string;
 }
 
-export async function fetchHeliusPage(
+// v7.19: primary host is mainnet.helius-rpc.com (current docs); the old
+// api.helius.xyz stays as a fallback if the primary errors.
+const HELIUS_BASES = ['https://mainnet.helius-rpc.com', 'https://api.helius.xyz'];
+
+async function fetchHeliusPageFrom(
+  base: string,
   apiKey: string,
   wallet: string,
   sinceSeconds: number,
   before: string | undefined,
 ): Promise<HeliusPage> {
-  const url = new URL(`https://api.helius.xyz/v0/addresses/${wallet}/transactions`);
+  const url = new URL(`${base}/v0/addresses/${wallet}/transactions`);
   url.searchParams.set('api-key', apiKey);
   url.searchParams.set('token-accounts', 'balanceChanged');
   url.searchParams.set('gte-time', String(sinceSeconds));
@@ -152,6 +157,22 @@ export async function fetchHeliusPage(
     return { transactions: null, reason: 'Unexpected Helius response shape' };
   }
   return { transactions: data };
+}
+
+export async function fetchHeliusPage(
+  apiKey: string,
+  wallet: string,
+  sinceSeconds: number,
+  before: string | undefined,
+): Promise<HeliusPage> {
+  let last: HeliusPage = { transactions: null, reason: 'Helius fetch failed' };
+  for (const base of HELIUS_BASES) {
+    const page = await fetchHeliusPageFrom(base, apiKey, wallet, sinceSeconds, before);
+    if (page.transactions) return page;
+    last = page;
+    console.warn(`[billing-verify] ${base} failed (${page.reason}) — trying next host`);
+  }
+  return last;
 }
 
 export interface TransferScan {

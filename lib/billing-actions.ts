@@ -1,3 +1,8 @@
+// Version 1.3 — lib/billing-actions.ts
+//
+// v1.3: partial and needs_review invoices answer with their own message;
+// partial invoices keep collecting same-payer top-ups for 7 days.
+//
 // Version 1.2 — lib/billing-actions.ts
 //
 // v1.2: verification goes through lib/billing-reconcile.ts (tolerant
@@ -29,7 +34,7 @@ import {
 import { waitUntil } from '@vercel/functions';
 import { createPaymentInvoice, countPendingInvoicesForKey, getPaymentById } from '@/lib/billing-store';
 import { reconcileInvoices } from '@/lib/billing-reconcile';
-import { LATE_PAYMENT_WINDOW_HOURS } from '@/lib/billing-match';
+import { LATE_PAYMENT_WINDOW_HOURS, PARTIAL_TOPUP_WINDOW_HOURS } from '@/lib/billing-match';
 import { notifyOwner } from '@/lib/owner-notify';
 
 export interface BillingActionResult {
@@ -137,7 +142,7 @@ export async function createInvoiceForKey(
       notifyOwner({
         title: '🧾 New invoice created',
         lines: [
-          `invoice ${payment.id.slice(0, 8)} (key ${String(key.id).slice(0, 8)}, tier ${key.tier})`,
+          `invoice ${String(payment.id).slice(0, 8)} (key ${String(key.id).slice(0, 8)}, tier ${key.tier})`,
           `${kind} $${usdAmount} — ${formatPayAmount(payment.pay_amount, currency)} ${currency}`,
         ],
       }),
@@ -200,27 +205,24 @@ export async function verifyPaymentForKeyId(
       };
     }
 
-    if (payment.status === 'partial') {
-      return {
-        status: 200,
-        body: {
-          verified: false,
-          partial: true,
-          reason:
-            'We received less than the invoice amount, so nothing was credited yet. The owner has been notified and will contact you.',
-        },
-      };
+    const PARTIAL_MESSAGE =
+      'We received less than the invoice amount, so nothing was credited yet. The owner has been notified. If you send the rest from the same wallet within 7 days it is added up automatically.';
+    const REVIEW_MESSAGE =
+      'Your payment arrived but the amount differs a lot from the invoice. It is waiting for a manual check; the owner has been notified.';
+    const createdMs = new Date(payment.created_at).getTime();
+
+    if (payment.status === 'partial' && Date.now() > createdMs + PARTIAL_TOPUP_WINDOW_HOURS * 3600 * 1000) {
+      return { status: 200, body: { verified: false, partial: true, reason: PARTIAL_MESSAGE } };
     }
 
-    const lateWindowEnd = new Date(payment.created_at).getTime() + LATE_PAYMENT_WINDOW_HOURS * 3600 * 1000;
-    if (payment.status === 'expired' && Date.now() > lateWindowEnd) {
+    const lateWindowEnd = createdMs + LATE_PAYMENT_WINDOW_HOURS * 3600 * 1000;
+    if ((payment.status === 'expired' || payment.status === 'needs_review') && Date.now() > lateWindowEnd) {
+      if (payment.status === 'needs_review') {
+        return { status: 200, body: { verified: false, needs_review: true, reason: REVIEW_MESSAGE } };
+      }
       return {
         status: 200,
-        body: {
-          verified: false,
-          expired: true,
-          reason: 'This invoice has expired. Please create a new one.',
-        },
+        body: { verified: false, expired: true, reason: 'This invoice has expired. Please create a new one.' },
       };
     }
 
@@ -251,26 +253,12 @@ export async function verifyPaymentForKeyId(
       };
     }
 
-    if (outcome.status === 'partial') {
-      return {
-        status: 200,
-        body: {
-          verified: false,
-          partial: true,
-          reason:
-            'We received less than the invoice amount, so nothing was credited yet. The owner has been notified and will contact you.',
-        },
-      };
+    if (outcome.status === 'partial' || (outcome.status === 'unchanged' && outcome.invoiceStatus === 'partial')) {
+      return { status: 200, body: { verified: false, partial: true, reason: PARTIAL_MESSAGE } };
     }
 
-    if (outcome.status === 'needs_review') {
-      return {
-        status: 200,
-        body: {
-          verified: false,
-          reason: 'Your payment was found and is waiting for a manual check. The owner has been notified.',
-        },
-      };
+    if (outcome.status === 'needs_review' || outcome.status === 'unchanged') {
+      return { status: 200, body: { verified: false, needs_review: true, reason: REVIEW_MESSAGE } };
     }
 
     if (outcome.status === 'expired') {

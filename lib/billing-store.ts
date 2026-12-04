@@ -1,3 +1,11 @@
+// Version 7.18 — lib/billing-store.ts
+//
+// v7.18: receipts (risk_api_payment_receipts) for partial / needs_review
+// transfers, generic reopen from expired / partial / needs_review,
+// recordConfirmedAmounts (received + overpaid), listPendingSiteOrders.
+// Everything that needs migrations/2026-12-04-payment-reconcile.sql
+// fails soft when it is not applied.
+//
 // Version 7.17 — lib/billing-store.ts
 //
 // v7.17: helpers for the payment reconciler (lib/billing-reconcile.ts):
@@ -131,7 +139,7 @@ import type { Currency, InvoiceKind } from '@/lib/billing-pricing';
 
 const TABLE = 'risk_api_payments';
 
-export type PaymentStatus = 'pending' | 'confirmed' | 'expired' | 'partial';
+export type PaymentStatus = 'pending' | 'confirmed' | 'expired' | 'partial' | 'needs_review';
 
 export interface PaymentRecord {
   id: string;
@@ -325,24 +333,51 @@ export async function expireStalePendingPayment(paymentId: string, ttlMinutes: n
   return data === true;
 }
 
-// Invoices that can still be paid: every 'pending' row, plus 'expired'
-// rows created at or after `sinceIso` (late payments). Filtering on
-// created_at is done in the query and again here, so a client that
-// ignores .gte() cannot widen the window.
-export async function listOpenInvoices(sinceIso: string): Promise<PaymentRecord[] | null> {
-  const { data, error } = await supabase
+const RECEIPTS_TABLE = 'risk_api_payment_receipts';
+
+function isMissingRelation(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === '42P01' ||
+    error.code === 'PGRST205' ||
+    (typeof error.message === 'string' && /does not exist|could not find the table/i.test(error.message))
+  );
+}
+
+// Invoices the reconciler cares about:
+//   pending / expired / needs_review created since `sinceIso` (72 h), and
+//   partial invoices created since `partialSinceIso` (7 days, they keep
+//   collecting same-payer top-ups).
+// Filtering on created_at is done in the query and again here, so a
+// client that ignores .gte() cannot widen the window.
+export async function listOpenInvoices(sinceIso: string, partialSinceIso?: string): Promise<PaymentRecord[] | null> {
+  const main = await supabase
     .from(TABLE)
     .select('*')
-    .in('status', ['pending', 'expired'])
+    .in('status', ['pending', 'expired', 'needs_review'])
     .gte('created_at', sinceIso)
     .limit(500);
-
-  if (error) {
-    console.error('[billing-store] listOpenInvoices error:', error.message);
+  if (main.error) {
+    console.error('[billing-store] listOpenInvoices error:', main.error.message);
     return null;
   }
-  const since = new Date(sinceIso).getTime();
-  return ((data ?? []) as PaymentRecord[]).filter((row) => new Date(row.created_at).getTime() >= since);
+  let rows = ((main.data ?? []) as PaymentRecord[]).filter(
+    (row) => new Date(row.created_at).getTime() >= new Date(sinceIso).getTime(),
+  );
+
+  if (partialSinceIso) {
+    const part = await supabase.from(TABLE).select('*').eq('status', 'partial').gte('created_at', partialSinceIso).limit(200);
+    if (part.error) {
+      // Before the migration there is no 'partial' status; nothing to load.
+      console.warn('[billing-store] partial invoices not loaded:', part.error.message);
+    } else {
+      rows = rows.concat(
+        ((part.data ?? []) as PaymentRecord[]).filter(
+          (row) => new Date(row.created_at).getTime() >= new Date(partialSinceIso).getTime(),
+        ),
+      );
+    }
+  }
+  return rows;
 }
 
 // Pending invoices older than `sinceIso` — past every payment window.
@@ -356,60 +391,144 @@ export async function listPendingOlderThan(sinceIso: string): Promise<PaymentRec
   return ((data ?? []) as PaymentRecord[]).filter((row) => new Date(row.created_at).getTime() < since);
 }
 
-export type ReopenResult = 'reopened' | 'not_expired' | 'amount_taken' | 'error';
+export type ReopenResult = 'reopened' | 'not_reopenable' | 'amount_taken' | 'error';
 
-// A late payment arrived for an expired invoice. Put it back to
+// A payment arrived for an invoice that is no longer 'pending' (expired,
+// partial that just got completed, or needs_review). Put it back to
 // 'pending' so the existing confirm_payment() RPC (which credits only
 // pending invoices) can claim it. 'amount_taken' means another pending
 // invoice now holds the same (currency, pay_amount) — the partial unique
-// index refuses the reopen; the owner is notified instead.
-export async function reopenExpiredPayment(paymentId: string): Promise<ReopenResult> {
+// index refuses; the owner is notified instead.
+export async function reopenPayment(paymentId: string, from: PaymentStatus[]): Promise<ReopenResult> {
   const { data, error } = await supabase
     .from(TABLE)
     .update({ status: 'pending' })
     .eq('id', paymentId)
-    .eq('status', 'expired')
+    .in('status', from)
     .select();
 
   if (error) {
     const taken =
       error.code === '23505' ||
       (typeof error.message === 'string' && error.message.includes('duplicate key value violates unique constraint'));
-    if (!taken) console.error('[billing-store] reopenExpiredPayment error:', error.message);
+    if (!taken) console.error('[billing-store] reopenPayment error:', error.message);
     return taken ? 'amount_taken' : 'error';
   }
-  return Array.isArray(data) && data.length > 0 ? 'reopened' : 'not_expired';
+  return Array.isArray(data) && data.length > 0 ? 'reopened' : 'not_reopenable';
 }
 
-// Records an underpayment. Needs the 'partial' status and the
-// received_amount column from migrations/2026-12-04-payment-reconcile.sql.
-// Returns false (and logs) if the migration is not applied yet; the
-// caller still notifies the owner, so the payment is never silently lost.
-export async function markPartialPayment(paymentId: string, txSignature: string, received: number): Promise<boolean> {
+// Sets 'partial' or 'needs_review' and the amount received so far.
+// Needs the new statuses from migrations/2026-12-04-payment-reconcile.sql;
+// returns false (and logs) if it is not applied. Never touches a
+// confirmed invoice.
+export async function markInvoiceState(
+  paymentId: string,
+  status: 'partial' | 'needs_review',
+  receivedTotal: number,
+): Promise<boolean> {
   const { data, error } = await supabase
     .from(TABLE)
-    .update({ status: 'partial', tx_signature: txSignature, received_amount: received })
+    .update({ status, received_amount: receivedTotal })
     .eq('id', paymentId)
-    .in('status', ['pending', 'expired'])
+    .in('status', ['pending', 'expired', 'partial', 'needs_review'])
     .select();
 
   if (error) {
-    console.error('[billing-store] markPartialPayment failed (is the 2026-12-04 migration applied?):', error.message);
+    console.error(`[billing-store] markInvoiceState(${status}) failed (is the 2026-12-04 migration applied?):`, error.message);
     return false;
   }
   return Array.isArray(data) && data.length > 0;
 }
 
-// Signatures already stored on any invoice or site order. null = could
-// not check (caller must not act on any match this round).
+// After a confirmed payment: what was really received, and any overpay.
+// Fail-soft — the credit itself already happened.
+export async function recordConfirmedAmounts(
+  paymentId: string,
+  received: number,
+  overpaidAmount: number,
+  overpaidUsd: number,
+): Promise<boolean> {
+  const { error } = await supabase
+    .from(TABLE)
+    .update({ received_amount: received, overpaid_amount: overpaidAmount || null, overpaid_usd: overpaidUsd || null })
+    .eq('id', paymentId);
+  if (error) {
+    console.warn('[billing-store] recordConfirmedAmounts failed (migration applied?):', error.message);
+    return false;
+  }
+  return true;
+}
+
+export type ReceiptKind = 'partial' | 'review' | 'payment';
+
+export interface PaymentReceipt {
+  payment_id: string;
+  tx_signature: string;
+  payer: string | null;
+  currency: Currency;
+  amount: number;
+  kind: ReceiptKind;
+}
+
+// One row per transfer linked to an invoice. The unique signature makes
+// a repeat harmless. false = could not store (table missing or error).
+export async function recordReceipt(receipt: PaymentReceipt): Promise<boolean> {
+  const { error } = await supabase.from(RECEIPTS_TABLE).insert(receipt);
+  if (error) {
+    if (error.code === '23505') return true;
+    if (isMissingRelation(error)) {
+      console.warn('[billing-store] receipts table missing — apply the 2026-12-04 migration');
+    } else {
+      console.error('[billing-store] recordReceipt error:', error.message);
+    }
+    return false;
+  }
+  return true;
+}
+
+// Receipts of the given invoices. [] when the table does not exist yet.
+export async function listReceipts(paymentIds: string[]): Promise<PaymentReceipt[]> {
+  if (paymentIds.length === 0) return [];
+  const { data, error } = await supabase.from(RECEIPTS_TABLE).select('*').in('payment_id', paymentIds);
+  if (error) {
+    if (!isMissingRelation(error)) console.error('[billing-store] listReceipts error:', error.message);
+    return [];
+  }
+  return (data ?? []) as PaymentReceipt[];
+}
+
+// Amounts of site orders that could be paid with a transfer to the same
+// wallet. Their payments must never be mistaken for API invoice payments.
+export async function listRecentSiteOrderAmounts(
+  sinceIso: string,
+): Promise<{ currency: string; pay_amount: number }[]> {
+  const { data, error } = await supabase
+    .from('site_orders')
+    .select('currency, pay_amount, created_at')
+    .gte('created_at', sinceIso)
+    .limit(1000);
+  if (error) {
+    console.warn('[billing-store] listRecentSiteOrderAmounts failed:', error.message);
+    return [];
+  }
+  return ((data ?? []) as { currency: string; pay_amount: number }[]).map((r) => ({
+    currency: r.currency,
+    pay_amount: Number(r.pay_amount),
+  }));
+}
+
+// Signatures already stored on any invoice, receipt or site order.
+// null = could not check (caller must not act on any match this round).
+// A missing receipts table is skipped (before the migration).
 export async function findUsedSignatures(signatures: string[]): Promise<Set<string> | null> {
   const used = new Set<string>();
   const unique = [...new Set(signatures)];
   for (let i = 0; i < unique.length; i += 50) {
     const chunk = unique.slice(i, i + 50);
-    for (const table of [TABLE, 'site_orders']) {
+    for (const table of [TABLE, 'site_orders', RECEIPTS_TABLE]) {
       const { data, error } = await supabase.from(table).select('tx_signature').in('tx_signature', chunk);
       if (error) {
+        if (table === RECEIPTS_TABLE && isMissingRelation(error)) continue;
         console.error('[billing-store] findUsedSignatures error:', error.message);
         return null;
       }

@@ -403,7 +403,7 @@ export default function BillingPanel() {
           setStep('success');
           return;
         }
-        if (data.expired || data.partial) {
+        if (data.expired || data.partial || data.needs_review) {
           setErrorMsg(data.reason || t.billingNotDetectedYet);
           setStep('error');
           return;
