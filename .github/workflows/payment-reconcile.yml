@@ -1,0 +1,80 @@
+# HOURLY BACKUP ONLY. The primary scheduler is Supabase pg_cron + pg_net
+# (migrations/2026-12-04-payment-reconcile-cron.sql), every 10 minutes.
+# This workflow is insurance in case that job stops.
+#
+# Before it works, add a repository secret:
+#   Settings -> Secrets and variables -> Actions -> New repository secret
+#   Name: RECONCILE_SECRET   Value: the same value as RECONCILE_SECRET in Vercel Production
+#
+# Notes: GitHub may start scheduled runs late, and pauses schedules of a
+# public repo after 60 days without repository activity. Without the
+# secret the job is skipped, not failed.
+name: payment-reconcile-backup
+
+on:
+  schedule:
+    - cron: '17 * * * *'     # hourly: pending + expired in last 72 h
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: payment-reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Call reconcile endpoint
+        env:
+          RECONCILE_SECRET: ${{ secrets.RECONCILE_SECRET }}
+        run: |
+          if [ -z "$RECONCILE_SECRET" ]; then
+            echo "::warning::RECONCILE_SECRET repository secret is not set - skipping"; exit 0
+          fi
+          code=$(curl -sS -o body.json -w '%{http_code}' --max-time 90 \
+            -H "Authorization: Bearer $RECONCILE_SECRET" \
+            "https://www.tnt-audit.com/api/v1/admin/reconcile-payments?window_hours=72")
+          cat body.json; echo
+          echo "HTTP $code"
+          [ "$code" = "200" ]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
