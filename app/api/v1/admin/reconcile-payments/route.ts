@@ -3,7 +3,7 @@
 // Re-checks API invoices against the billing wallet and credits payments
 // the user's own poll missed (tab closed, paid late, paid after expiry).
 //
-// Auth: `Authorization: Bearer $CRON_SECRET` (same secret and same
+// Auth: `Authorization: Bearer $RECONCILE_SECRET` or `Bearer $CRON_SECRET` (same secret and same
 // constant-time check as cleanup-history). Fails closed if unset.
 //
 // Who calls it (Vercel Hobby allows only daily crons):
@@ -29,10 +29,18 @@ export const maxDuration = 60;
 
 async function handle(request: NextRequest) {
   const authHeader = request.headers.get('authorization');
-  const cronSecret = process.env.CRON_SECRET;
   const bearer =
     authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : null;
-  if (!cronSecret || !secureCompare(bearer, cronSecret)) {
+  // RECONCILE_SECRET: Supabase pg_cron + GitHub backup. CRON_SECRET: Vercel's
+  // own daily cron. Unset/empty values never match; both unset -> 401.
+  const secrets = [process.env.RECONCILE_SECRET, process.env.CRON_SECRET].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  );
+  let ok = false;
+  for (const secret of secrets) {
+    if (secureCompare(bearer, secret)) ok = true; // no early exit: constant work
+  }
+  if (!ok) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

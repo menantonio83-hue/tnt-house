@@ -850,3 +850,35 @@ describe('confirm_payment only accepts pending rows', () => {
     });
   }
 });
+
+describe('reconcile endpoint auth: RECONCILE_SECRET or CRON_SECRET', () => {
+  const req = (token?: string) =>
+    new NextRequest('https://www.tnt-audit.com/api/v1/admin/reconcile-payments?window_hours=24', {
+      headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+    });
+
+  it('accepts either secret, rejects anything else', async () => {
+    process.env.RECONCILE_SECRET = 'reconcile-test';
+    process.env.CRON_SECRET = 'cron-test';
+    helius(() => []);
+    const { GET } = await import('@/app/api/v1/admin/reconcile-payments/route');
+    expect((await GET(req('reconcile-test'))).status).toBe(200);
+    expect((await GET(req('cron-test'))).status).toBe(200);
+    expect((await GET(req('wrong'))).status).toBe(401);
+    expect((await GET(req())).status).toBe(401);
+  });
+
+  it('empty or unset secrets never match; both unset -> 401', async () => {
+    process.env.RECONCILE_SECRET = '';
+    delete process.env.CRON_SECRET;
+    helius(() => []);
+    const { GET } = await import('@/app/api/v1/admin/reconcile-payments/route');
+    expect((await GET(req(''))).status).toBe(401);
+    expect((await GET(req('anything'))).status).toBe(401);
+    process.env.CRON_SECRET = 'cron-test';
+    expect((await GET(req('cron-test'))).status).toBe(200);
+    expect((await GET(req(''))).status).toBe(401);
+    delete process.env.RECONCILE_SECRET;
+    delete process.env.CRON_SECRET;
+  });
+});

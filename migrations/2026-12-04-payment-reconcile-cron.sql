@@ -11,14 +11,14 @@
 --   1. Dashboard -> Database -> Extensions: enable "pg_cron" and "pg_net"
 --      (and "supabase_vault" if it is not already on).
 --   2. Store the secret ONCE in the SQL editor. The value is the same as
---      CRON_SECRET in Vercel Production (paste it in place of <PASTE>):
+--      RECONCILE_SECRET in Vercel Production (not CRON_SECRET: it is Sensitive and cannot be read back) (paste it in place of <PASTE>):
 --
---        select vault.create_secret('<PASTE>', 'tnt_cron_secret',
+--        select vault.create_secret('<PASTE>', 'tnt_reconcile_secret',
 --                                   'Bearer secret for tnt-audit reconcile endpoint');
 --
 --      To rotate later:
 --        select vault.update_secret(
---          (select id from vault.secrets where name = 'tnt_cron_secret'),
+--          (select id from vault.secrets where name = 'tnt_reconcile_secret'),
 --          '<NEW VALUE>');
 --      Do not leave the value in the SQL editor history or in chat.
 --
@@ -59,7 +59,7 @@ select cron.schedule(
     url := 'https://www.tnt-audit.com/api/v1/admin/reconcile-payments?window_hours=24',
     headers := jsonb_build_object(
       'Authorization',
-      'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'tnt_cron_secret' limit 1)
+      'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'tnt_reconcile_secret' limit 1)
     ),
     timeout_milliseconds := 55000
   );
@@ -74,7 +74,7 @@ select cron.schedule(
     url := 'https://www.tnt-audit.com/api/v1/admin/reconcile-payments?window_hours=72',
     headers := jsonb_build_object(
       'Authorization',
-      'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'tnt_cron_secret' limit 1)
+      'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'tnt_reconcile_secret' limit 1)
     ),
     timeout_milliseconds := 55000
   );
