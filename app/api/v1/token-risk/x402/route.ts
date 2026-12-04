@@ -1,3 +1,10 @@
+// Version 1.12 — app/api/v1/token-risk/x402/route.ts
+//
+// v1.12: every successful settle is written to x402_payments (signature,
+// payer, amount, asset, network, pay_to, resource, mint) via waitUntil.
+// Fail-soft: a missing table or DB error is logged and the paid call
+// still returns 200.
+//
 // Version 1.11 — app/api/v1/token-risk/x402/route.ts
 //
 // v1.11: replay protection. The 402 challenge is unchanged. A known
@@ -41,6 +48,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchTokenRisk, toPublicTokenRisk } from '@/lib/token-risk-core';
 import { consumePendingGrace, grantPendingGrace } from '@/lib/x402/pending-grace';
 import { waitUntil } from '@vercel/functions';
+import { logX402Payment } from '@/lib/x402/payment-log';
 import {
   buildPaymentRequiredBody,
   verifyPayment,
@@ -290,6 +298,7 @@ export async function GET(request: NextRequest) {
       await saveX402Receipt(receiptId, { state: 'settled', mint, transactionHash: settlement.transactionHash });
     }
     claimToken = null;
+    waitUntil(recordSettlement(settlement.transactionHash, settlement.payer, requirement, mint));
 
     // v1.10: this call just paid to kick off (or check) this mint's
     // analysis — if it's still 'pending', open a short free-repoll
@@ -396,6 +405,7 @@ async function handleKnownReceipt(
   const settlement = await settlePayment(paymentHeader, requirement);
   if (settlement.success || isAlreadySettled(settlement.errorReason)) {
     await saveX402Receipt(receiptId, { state: 'settled', mint, transactionHash: settlement.transactionHash });
+    if (settlement.success) waitUntil(recordSettlement(settlement.transactionHash, settlement.payer, requirement, mint));
     if (result.cluster_analysis === 'pending') waitUntil(grantPendingGrace(mint));
     console.log('[x402] settle retry ok', { mint, totalMs: Date.now() - t0 });
     return paidResponse(result, settlement.transactionHash, requirement.network);
@@ -405,4 +415,23 @@ async function handleKnownReceipt(
   }
   await releaseX402Receipt(receiptId, null);
   return respond402({ ...challenge, error: settlement.errorReason ?? 'Payment settlement failed' });
+}
+
+// v1.12: durable x402 bookkeeping (lib/x402/payment-log.ts). Fail-soft.
+async function recordSettlement(
+  transactionHash: string | undefined,
+  payer: string | undefined,
+  requirement: PaymentRequiredBody['accepts'][number],
+  mint: string,
+): Promise<void> {
+  await logX402Payment({
+    txSignature: transactionHash,
+    payer,
+    amountAtomic: requirement.amount,
+    asset: requirement.asset,
+    network: requirement.network,
+    payTo: requirement.payTo,
+    resource: RESOURCE_PATH,
+    mint,
+  });
 }

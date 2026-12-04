@@ -299,6 +299,8 @@ export interface RiskApiTranslations {
   manualPayNote: string;
   copyLabel: string;
   verifyingText: string;
+  billingAutoConfirmNote: string;
+  billingNotDetectedYet: string;
   verifyingAttemptPrefix: string;
   verifyingAttemptSuffix: string;
   paymentConfirmed: string;
@@ -661,6 +663,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: 'Send exactly this amount from any Solana wallet or exchange. Your credit will be applied automatically once the payment is detected — no need to do anything else after sending.',
     copyLabel: 'Copy',
     verifyingText: 'Checking blockchain for your payment...',
+    billingAutoConfirmNote: "Your payment will be confirmed automatically, even if you close this page.",
+    billingNotDetectedYet: "Payment not detected yet. If you already paid, it will be credited automatically within 72 hours. Questions: contact us in Telegram with your tx signature.",
     verifyingAttemptPrefix: 'Attempt',
     verifyingAttemptSuffix: '— this can take a minute or two.',
     paymentConfirmed: 'Payment confirmed!',
@@ -1016,6 +1020,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: 'Envía exactamente este importe desde cualquier wallet o exchange de Solana. Tu crédito se aplicará automáticamente en cuanto se detecte el pago — no hace falta hacer nada más después de enviarlo.',
     copyLabel: 'Copiar',
     verifyingText: 'Comprobando la blockchain en busca de tu pago...',
+    billingAutoConfirmNote: "Tu pago se confirmará automáticamente, incluso si cierras esta página.",
+    billingNotDetectedYet: "Aún no se detecta el pago. Si ya pagaste, se acreditará automáticamente en un plazo de 72 horas. Dudas: escríbenos en Telegram con la firma de tu transacción.",
     verifyingAttemptPrefix: 'Intento',
     verifyingAttemptSuffix: '— esto puede tardar uno o dos minutos.',
     paymentConfirmed: '¡Pago confirmado!',
@@ -1368,6 +1374,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: 'Envoyez exactement ce montant depuis n\'importe quel wallet ou exchange Solana. Votre crédit sera appliqué automatiquement dès que le paiement sera détecté — rien d\'autre à faire après l\'envoi.',
     copyLabel: 'Copier',
     verifyingText: 'Vérification de la blockchain pour votre paiement...',
+    billingAutoConfirmNote: "Votre paiement sera confirmé automatiquement, même si vous fermez cette page.",
+    billingNotDetectedYet: "Paiement pas encore détecté. Si vous avez déjà payé, il sera crédité automatiquement sous 72 heures. Questions : contactez-nous sur Telegram avec la signature de votre transaction.",
     verifyingAttemptPrefix: 'Tentative',
     verifyingAttemptSuffix: '— cela peut prendre une à deux minutes.',
     paymentConfirmed: 'Paiement confirmé !',
@@ -1720,6 +1728,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: 'Στείλε ακριβώς αυτό το ποσό από οποιοδήποτε Solana wallet ή exchange. Η πίστωσή σου θα εφαρμοστεί αυτόματα μόλις εντοπιστεί η πληρωμή — δεν χρειάζεται να κάνεις τίποτα άλλο μετά την αποστολή.',
     copyLabel: 'Αντιγραφή',
     verifyingText: 'Έλεγχος blockchain για την πληρωμή σου...',
+    billingAutoConfirmNote: "Η πληρωμή σου θα επιβεβαιωθεί αυτόματα, ακόμα κι αν κλείσεις αυτή τη σελίδα.",
+    billingNotDetectedYet: "Η πληρωμή δεν εντοπίστηκε ακόμα. Αν έχεις ήδη πληρώσει, θα πιστωθεί αυτόματα μέσα σε 72 ώρες. Απορίες: γράψε μας στο Telegram με την υπογραφή της συναλλαγής.",
     verifyingAttemptPrefix: 'Προσπάθεια',
     verifyingAttemptSuffix: '— αυτό μπορεί να πάρει ένα με δύο λεπτά.',
     paymentConfirmed: 'Η πληρωμή επιβεβαιώθηκε!',
@@ -2072,6 +2082,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: 'Отправь ровно эту сумму с любого Solana-кошелька или биржи. Баланс начислится автоматически, как только платёж будет обнаружен — после отправки больше ничего делать не нужно.',
     copyLabel: 'Копировать',
     verifyingText: 'Проверяю блокчейн на предмет твоего платежа...',
+    billingAutoConfirmNote: "Оплата подтвердится автоматически, даже если ты закроешь эту страницу.",
+    billingNotDetectedYet: "Платёж пока не найден. Если ты уже оплатил, он зачислится автоматически в течение 72 часов. Вопросы: напиши нам в Telegram с подписью транзакции.",
     verifyingAttemptPrefix: 'Попытка',
     verifyingAttemptSuffix: '— это может занять минуту-две.',
     paymentConfirmed: 'Платёж подтверждён!',
@@ -2427,6 +2439,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: 'Invia esattamente questo importo da qualsiasi wallet o exchange Solana. Il tuo credito verrà applicato automaticamente non appena il pagamento sarà rilevato — non serve fare altro dopo l\'invio.',
     copyLabel: 'Copia',
     verifyingText: 'Controllo della blockchain per il tuo pagamento...',
+    billingAutoConfirmNote: "Il pagamento verrà confermato automaticamente, anche se chiudi questa pagina.",
+    billingNotDetectedYet: "Pagamento non ancora rilevato. Se hai già pagato, verrà accreditato automaticamente entro 72 ore. Domande: scrivici su Telegram con la firma della transazione.",
     verifyingAttemptPrefix: 'Tentativo',
     verifyingAttemptSuffix: '— può richiedere uno o due minuti.',
     paymentConfirmed: 'Pagamento confermato!',
@@ -2779,6 +2793,8 @@ export const RISK_API_TRANSLATIONS: Record<LangCode, RiskApiTranslations> = {
     manualPayNote: '从任意 Solana 钱包或交易所发送这个确切金额即可。一旦检测到付款，你的额度将自动生效 —— 发送后无需再做任何操作。',
     copyLabel: '复制',
     verifyingText: '正在链上查询你的付款…',
+    billingAutoConfirmNote: "即使关闭此页面，你的付款也会自动确认。",
+    billingNotDetectedYet: "暂未检测到付款。如果你已付款，将在 72 小时内自动到账。如有疑问，请在 Telegram 联系我们并附上交易签名。",
     verifyingAttemptPrefix: '第',
     verifyingAttemptSuffix: '次尝试 —— 这可能需要一两分钟。',
     paymentConfirmed: '付款已确认！',

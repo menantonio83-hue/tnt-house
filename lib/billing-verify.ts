@@ -1,3 +1,21 @@
+// Version 7.18 — lib/billing-verify.ts
+//
+// v7.18: Helius pagination fixed and shared with the new reconciler.
+// - The cursor parameter is `before-signature` (the old code sent
+//   `before`, which Helius does not document, so page 2+ may have
+//   repeated page 1).
+// - No `type=TRANSFER` filter any more. With a type filter Helius scans
+//   only ~50 transactions per call and can answer with an error that
+//   carries a continuation signature; the old code treated that as
+//   "Helius error" and stopped. Without the filter we read every
+//   transaction (newest first) back to the invoice time. Both billing
+//   wallets are low-volume, so this costs a few calls at most. The
+//   continuation error is still handled in case Helius sends it.
+// - fetchIncomingTransfers() returns normalized incoming transfers for
+//   lib/billing-reconcile.ts (tolerant matching for API invoices).
+// - findMatchingPayment() keeps its exact-amount behaviour for site
+//   orders (app/api/verify-payment), now on top of the same fetcher.
+//
 // Version 7.17 — lib/billing-verify.ts
 //
 // v7.17: a payment can no longer be credited to the wrong invoice.
@@ -43,13 +61,12 @@
 // tolerance instead — loose enough for float rounding, nowhere near
 // loose enough to match a different invoice.
 
-import { SOL_SALT_SCALE, USDC_SALT_SCALE } from '@/lib/billing-pricing';
+import { SOL_SALT_SCALE, USDC_SALT_SCALE, type Currency } from '@/lib/billing-pricing';
 import { supabaseAdmin } from '@/lib/supabase-admin';
+import { BILLING_WALLET, LAMPORTS_PER_SOL, MRDT_MINT, USDC_MINT } from '@/lib/payment-config';
+import type { IncomingTransfer } from '@/lib/billing-match';
 
-const RECIPIENT_WALLET = 'Ev6oXBXo6qyoaT5wypJ2Umxch91F7cFvE1SarYLaUn8Z';
-const MRDT_MINT = '8Q22r9qUm4AzFzTpZgaPYMxqq4z5WxE9FVa7X9dsvmBg';
-const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-const LAMPORTS_PER_SOL = 1_000_000_000;
+const RECIPIENT_WALLET = BILLING_WALLET;
 
 // MRDT invoices are whole tokens, so half a token only covers float
 // rounding. USDC and SOL are not in this table: they must match exactly
@@ -65,7 +82,7 @@ const TOLERANCE: Record<string, number> = {
 // transfers in the window between invoice creation and payment is an
 // edge case not handled here; documented, not silently unbounded.
 const PAGE_LIMIT = 100;
-const MAX_PAGES = 5;
+const MAX_PAGES = 10;
 
 export interface PaymentMatch {
   found: boolean;
@@ -86,18 +103,28 @@ function isFailedTx(tx: any): boolean {
   return tx.transactionError != null;
 }
 
-async function fetchHeliusPage(
+const CONTINUATION_RE = /parameter set to ([1-9A-HJ-NP-Za-km-z]{32,100})/;
+
+export interface HeliusPage {
+  transactions: any[] | null;
+  // Set when Helius answered "no events in this search window, continue
+  // from <signature>" instead of returning an array.
+  continueFrom?: string;
+  reason?: string;
+}
+
+export async function fetchHeliusPage(
   apiKey: string,
+  wallet: string,
   sinceSeconds: number,
   before: string | undefined,
-): Promise<{ transactions: any[] | null; reason?: string }> {
-  const url = new URL(`https://api.helius.xyz/v0/addresses/${RECIPIENT_WALLET}/transactions`);
+): Promise<HeliusPage> {
+  const url = new URL(`https://api.helius.xyz/v0/addresses/${wallet}/transactions`);
   url.searchParams.set('api-key', apiKey);
-  url.searchParams.set('type', 'TRANSFER');
   url.searchParams.set('token-accounts', 'balanceChanged');
   url.searchParams.set('gte-time', String(sinceSeconds));
   url.searchParams.set('limit', String(PAGE_LIMIT));
-  if (before) url.searchParams.set('before', before);
+  if (before) url.searchParams.set('before-signature', before);
 
   let response: Response;
   try {
@@ -106,15 +133,102 @@ async function fetchHeliusPage(
     return { transactions: null, reason: e.message || 'Helius fetch failed' };
   }
 
+  let data: any = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (data && !Array.isArray(data) && typeof data.error === 'string') {
+    const m = data.error.match(CONTINUATION_RE);
+    if (m) return { transactions: [], continueFrom: m[1] };
+  }
+
   if (!response.ok) {
     return { transactions: null, reason: `Helius error: ${response.status}` };
   }
-
-  const data = await response.json();
   if (!Array.isArray(data)) {
     return { transactions: null, reason: 'Unexpected Helius response shape' };
   }
   return { transactions: data };
+}
+
+export interface TransferScan {
+  transfers: IncomingTransfer[];
+  ok: boolean;
+  reason?: string;
+}
+
+// All successful incoming SOL / USDC / MRDT transfers to `wallet` since
+// `sinceSeconds`, one entry per (signature, currency) with amounts summed.
+// Transactions the wallet itself paid the fee for (its own swaps or
+// sends) are skipped: they are never customer payments.
+export async function fetchIncomingTransfers(wallet: string, sinceSeconds: number): Promise<TransferScan> {
+  const apiKey = process.env.HELIUS_API_KEY;
+  if (!apiKey) return { transfers: [], ok: false, reason: 'HELIUS_API_KEY missing' };
+
+  const transfers: IncomingTransfer[] = [];
+  let before: string | undefined;
+
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const result = await fetchHeliusPage(apiKey, wallet, sinceSeconds, before);
+    if (!result.transactions) return { transfers, ok: false, reason: result.reason || 'Helius fetch failed' };
+    if (result.continueFrom) {
+      before = result.continueFrom;
+      continue;
+    }
+    const txs = result.transactions;
+    if (txs.length === 0) return { transfers, ok: true };
+
+    for (const tx of txs) transfers.push(...normalizeIncoming(tx, wallet, sinceSeconds));
+
+    const oldest = txs[txs.length - 1];
+    if (txs.length < PAGE_LIMIT) return { transfers, ok: true };
+    if (typeof oldest?.timestamp === 'number' && oldest.timestamp < sinceSeconds) return { transfers, ok: true };
+    if (typeof oldest?.signature !== 'string') return { transfers, ok: true };
+    before = oldest.signature;
+  }
+  // Ran out of pages: report what we saw but flag it, so callers never
+  // treat "not found" as final (an invoice is never expired on this).
+  console.warn(`[billing-verify] stopped after ${MAX_PAGES} Helius pages for ${wallet}`);
+  return { transfers, ok: false, reason: 'Too many transactions to scan' };
+}
+
+export function normalizeIncoming(tx: any, wallet: string, sinceSeconds: number): IncomingTransfer[] {
+  if (!tx || isFailedTx(tx)) return [];
+  if (typeof tx.signature !== 'string' || tx.signature.length === 0) return [];
+  if (typeof tx.timestamp === 'number' && tx.timestamp < sinceSeconds) return [];
+  if (tx.feePayer === wallet) return [];
+  const timestamp = typeof tx.timestamp === 'number' ? tx.timestamp : Math.floor(Date.now() / 1000);
+
+  const sums: Partial<Record<Currency, { amount: number; sender: string | null }>> = {};
+  const add = (currency: Currency, amount: number, sender: string | null) => {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    const cur = sums[currency] ?? { amount: 0, sender: null };
+    cur.amount += amount;
+    cur.sender = cur.sender ?? sender;
+    sums[currency] = cur;
+  };
+
+  for (const t of tx.tokenTransfers ?? []) {
+    if (t?.toUserAccount !== wallet || t?.fromUserAccount === wallet) continue;
+    const amount = parseFloat(t.tokenAmount ?? t.amount ?? 0);
+    if (t.mint === USDC_MINT) add('USDC', amount, t.fromUserAccount ?? null);
+    else if (t.mint === MRDT_MINT) add('MRDT', amount, t.fromUserAccount ?? null);
+  }
+  for (const t of tx.nativeTransfers ?? []) {
+    if (t?.toUserAccount !== wallet || t?.fromUserAccount === wallet) continue;
+    add('SOL', Number(t.amount || 0) / LAMPORTS_PER_SOL, t.fromUserAccount ?? null);
+  }
+
+  return (Object.keys(sums) as Currency[]).map((currency) => ({
+    signature: tx.signature,
+    timestamp,
+    currency,
+    amount: currency === 'USDC' ? Math.round(sums[currency]!.amount * 1e6) / 1e6 : sums[currency]!.amount,
+    sender: sums[currency]!.sender,
+  }));
 }
 
 interface AmountCandidate {
@@ -229,7 +343,12 @@ export async function findMatchingPayment(
   const candidates: AmountCandidate[] = [];
 
   for (let page = 0; page < MAX_PAGES; page++) {
-    const { transactions, reason } = await fetchHeliusPage(apiKey, sinceSeconds, before);
+    const { transactions, reason, continueFrom } = await fetchHeliusPage(apiKey, RECIPIENT_WALLET, sinceSeconds, before);
+
+    if (continueFrom) {
+      before = continueFrom;
+      continue;
+    }
 
     if (!transactions) {
       // A transient fetch/parse error on this page — stop paginating

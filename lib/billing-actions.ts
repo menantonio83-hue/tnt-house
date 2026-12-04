@@ -1,3 +1,9 @@
+// Version 1.2 — lib/billing-actions.ts
+//
+// v1.2: verification goes through lib/billing-reconcile.ts (tolerant
+// amounts, late payments on expired invoices within 72 h, partial
+// payments recorded). The owner is notified when an invoice is created.
+//
 // Version 1.1 — lib/billing-actions.ts
 //
 // v1.1: exports verifyPaymentForKeyId(keyId, paymentId) so owner-handoff polling can verify a payment without exposing or requiring the full ApiKeyRecord; verifyPaymentForKey(key, paymentId) is now a thin wrapper.
@@ -17,18 +23,14 @@ import {
   MAX_TOPUP_USD,
   MAX_PENDING_INVOICES_PER_KEY,
   MAX_SALT_ATTEMPTS,
-  PENDING_INVOICE_TTL_MINUTES,
   type Currency,
   type InvoiceKind,
 } from '@/lib/billing-pricing';
-import {
-  createPaymentInvoice,
-  countPendingInvoicesForKey,
-  getPaymentById,
-  confirmPayment,
-  expireStalePendingPayment,
-} from '@/lib/billing-store';
-import { findMatchingPayment } from '@/lib/billing-verify';
+import { waitUntil } from '@vercel/functions';
+import { createPaymentInvoice, countPendingInvoicesForKey, getPaymentById } from '@/lib/billing-store';
+import { reconcileInvoices } from '@/lib/billing-reconcile';
+import { LATE_PAYMENT_WINDOW_HOURS } from '@/lib/billing-match';
+import { notifyOwner } from '@/lib/owner-notify';
 
 export interface BillingActionResult {
   status: number;
@@ -131,6 +133,16 @@ export async function createInvoiceForKey(
       };
     }
 
+    waitUntil(
+      notifyOwner({
+        title: '🧾 New invoice created',
+        lines: [
+          `invoice ${payment.id.slice(0, 8)} (key ${String(key.id).slice(0, 8)}, tier ${key.tier})`,
+          `${kind} $${usdAmount} — ${formatPayAmount(payment.pay_amount, currency)} ${currency}`,
+        ],
+      }),
+    );
+
     return {
       status: 200,
       body: {
@@ -188,7 +200,20 @@ export async function verifyPaymentForKeyId(
       };
     }
 
-    if (payment.status === 'expired') {
+    if (payment.status === 'partial') {
+      return {
+        status: 200,
+        body: {
+          verified: false,
+          partial: true,
+          reason:
+            'We received less than the invoice amount, so nothing was credited yet. The owner has been notified and will contact you.',
+        },
+      };
+    }
+
+    const lateWindowEnd = new Date(payment.created_at).getTime() + LATE_PAYMENT_WINDOW_HOURS * 3600 * 1000;
+    if (payment.status === 'expired' && Date.now() > lateWindowEnd) {
       return {
         status: 200,
         body: {
@@ -199,17 +224,12 @@ export async function verifyPaymentForKeyId(
       };
     }
 
-    // payment.status === 'pending' from here on. Always search for a
-    // match FIRST — only consider expiring if genuinely not found, so a
-    // payment that landed on-chain just before the TTL boundary always
-    // gets at least one real chance to be matched on this exact poll.
-    const match = await findMatchingPayment(
-      payment.pay_amount,
-      payment.currency,
-      new Date(payment.created_at).getTime(),
-    );
+    // 'pending', or 'expired' but still inside the late-payment window:
+    // look for a payment first, expire only when genuinely not found.
+    const { outcomes } = await reconcileInvoices({ focusInvoiceId: payment.id });
+    const outcome = outcomes.get(payment.id);
 
-    if (match.temporaryError) {
+    if (!outcome || outcome.status === 'temporary_error') {
       // Could not finish the check — never expire here, money may have arrived.
       return {
         status: 503,
@@ -217,83 +237,85 @@ export async function verifyPaymentForKeyId(
       };
     }
 
-    if (!match.found || !match.signature) {
-      const justExpired = await expireStalePendingPayment(payment.id, PENDING_INVOICE_TTL_MINUTES);
-      if (justExpired) {
-        return {
-          status: 200,
-          body: {
-            verified: false,
-            expired: true,
-            reason: 'This invoice expired before payment was detected. Please create a new one.',
-          },
-        };
-      }
-      return { status: 200, body: { verified: false, reason: match.reason || 'Not found yet' } };
-    }
-
-    const result = await confirmPayment(payment.id, match.signature);
-
-    if (!result.claimed) {
-      if (result.reason) {
-        // Genuine collision caught by the DB constraint — this specific
-        // invoice did NOT get credited. Tell the truth instead of
-        // reporting success.
-        return {
-          status: 200,
-          body: {
-            verified: false,
-            reason:
-              'This payment amount matched a transaction already used for a different invoice. Please start a new top-up/subscription — you were not charged twice.',
-          },
-        };
-      }
-
-      // No reason: ambiguous. Could be "a concurrent poll for this same
-      // payment_id already confirmed it" (fine) OR "it expired
-      // concurrently" OR some other state change. Never assume success —
-      // re-read the real status and answer honestly.
-      const recheck = await getPaymentById(payment.id);
-
-      if (recheck?.status === 'confirmed') {
-        return {
-          status: 200,
-          body: {
-            verified: true,
-            already: true,
-            kind: recheck.kind,
-            tx_signature: recheck.tx_signature,
-          },
-        };
-      }
-      if (recheck?.status === 'expired') {
-        return {
-          status: 200,
-          body: {
-            verified: false,
-            expired: true,
-            reason: 'This invoice expired before payment was detected. Please create a new one.',
-          },
-        };
-      }
+    if (outcome.status === 'confirmed') {
       return {
         status: 200,
         body: {
-          verified: false,
-          reason: 'Could not confirm payment right now — please try again in a moment.',
+          verified: true,
+          kind: outcome.confirm.kind,
+          subscription_expires_at: outcome.confirm.subscription_expires_at ?? null,
+          credit_balance_usd: outcome.confirm.credit_balance_usd ?? null,
+          tx_signature: outcome.signature,
+          late: payment.status === 'expired' ? true : undefined,
         },
       };
     }
 
+    if (outcome.status === 'partial') {
+      return {
+        status: 200,
+        body: {
+          verified: false,
+          partial: true,
+          reason:
+            'We received less than the invoice amount, so nothing was credited yet. The owner has been notified and will contact you.',
+        },
+      };
+    }
+
+    if (outcome.status === 'needs_review') {
+      return {
+        status: 200,
+        body: {
+          verified: false,
+          reason: 'Your payment was found and is waiting for a manual check. The owner has been notified.',
+        },
+      };
+    }
+
+    if (outcome.status === 'expired') {
+      return {
+        status: 200,
+        body: {
+          verified: false,
+          expired: true,
+          reason:
+            'This invoice expired before payment was detected. If you already paid, it will still be credited automatically within 72 hours.',
+        },
+      };
+    }
+
+    if (outcome.status === 'not_found') {
+      return { status: 200, body: { verified: false, reason: outcome.reason || 'Not found yet' } };
+    }
+
+    // confirm_failed
+    if (outcome.confirm.reason) {
+      // Genuine collision caught by the DB constraint — this specific
+      // invoice did NOT get credited. Tell the truth instead of
+      // reporting success.
+      return {
+        status: 200,
+        body: {
+          verified: false,
+          reason:
+            'This payment amount matched a transaction already used for a different invoice. Please start a new top-up/subscription — you were not charged twice.',
+        },
+      };
+    }
+
+    // No reason: ambiguous (a concurrent poll or the cron may have just
+    // confirmed it). Never assume success — re-read the real status.
+    const recheck = await getPaymentById(payment.id);
+    if (recheck?.status === 'confirmed') {
+      return {
+        status: 200,
+        body: { verified: true, already: true, kind: recheck.kind, tx_signature: recheck.tx_signature },
+      };
+    }
     return {
       status: 200,
-      body: {
-        verified: true,
-        kind: result.kind,
-        subscription_expires_at: result.subscription_expires_at ?? null,
-        credit_balance_usd: result.credit_balance_usd ?? null,
-        tx_signature: match.signature,
-      },
+      body: { verified: false, reason: 'Could not confirm payment right now — please try again in a moment.' },
     };
   } catch (error: any) {
     console.error('[billing/verify-payment] error:', error);

@@ -1,12 +1,15 @@
-import { rows, type Row } from './state';
+import { injectedErrors, rows, type Row } from './state';
 
 type Filter =
   | { kind: 'eq'; col: string; val: unknown }
-  | { kind: 'in'; col: string; val: unknown[] };
+  | { kind: 'in'; col: string; val: unknown[] }
+  | { kind: 'gte' | 'lt'; col: string; val: unknown };
 
 function matches(row: Row, filters: Filter[]): boolean {
   return filters.every((filter) => {
     if (filter.kind === 'eq') return row[filter.col] === filter.val;
+    if (filter.kind === 'gte') return String(row[filter.col]) >= String(filter.val);
+    if (filter.kind === 'lt') return String(row[filter.col]) < String(filter.val);
     return filter.val.includes(row[filter.col]);
   });
 }
@@ -43,6 +46,20 @@ class Query {
     return this;
   }
 
+  gte(column: string, value: unknown): this {
+    this.filters.push({ kind: 'gte', col: column, val: value });
+    return this;
+  }
+
+  lt(column: string, value: unknown): this {
+    this.filters.push({ kind: 'lt', col: column, val: value });
+    return this;
+  }
+
+  limit(_n: number): this {
+    return this;
+  }
+
   in(column: string, value: unknown[]): this {
     this.filters.push({ kind: 'in', col: column, val: value });
     return this;
@@ -66,6 +83,11 @@ class Query {
 
   private run(mode: 'maybe' | 'one' | 'many'): { data: any; error: any } {
     const table = rows(this.table);
+    const injected = injectedErrors.findIndex((e) => e.table === this.table && e.op === this.operation);
+    if (injected >= 0) {
+      const [{ error }] = injectedErrors.splice(injected, 1);
+      return { data: null, error };
+    }
 
     if (this.operation === 'insert') {
       const incoming = Array.isArray(this.payload) ? this.payload : [this.payload ?? {}];
@@ -128,6 +150,31 @@ function rpc(name: string, args: Record<string, unknown>): { data: unknown; erro
     const left = (have - cost) / 1_000_000;
     key.credit_balance_usd = left;
     return { data: left, error: null };
+  }
+  if (name === 'confirm_payment') {
+    const payments = rows('risk_api_payments');
+    const payment = payments.find((item) => item.id === args.p_payment_id);
+    if (!payment || payment.status !== 'pending') return { data: { claimed: false }, error: null };
+    if (payments.some((item) => item.tx_signature === args.p_tx_signature)) {
+      return { data: { claimed: false, reason: 'signature_already_used' }, error: null };
+    }
+    payment.status = 'confirmed';
+    payment.tx_signature = args.p_tx_signature;
+    payment.confirmed_at = new Date().toISOString();
+    const key = rows('api_keys').find((item) => item.id === payment.key_id);
+    if (payment.kind === 'topup' && key) {
+      key.credit_balance_usd = Number(key.credit_balance_usd ?? 0) + Number(payment.usd_amount);
+      return { data: { claimed: true, kind: 'topup', credit_balance_usd: key.credit_balance_usd }, error: null };
+    }
+    return { data: { claimed: true, kind: payment.kind }, error: null };
+  }
+  if (name === 'expire_stale_pending_payment') {
+    const payment = rows('risk_api_payments').find((item) => item.id === args.p_payment_id);
+    if (!payment || payment.status !== 'pending') return { data: false, error: null };
+    const ageMs = Date.now() - new Date(String(payment.created_at)).getTime();
+    if (ageMs < Number(args.p_ttl_minutes) * 60_000) return { data: false, error: null };
+    payment.status = 'expired';
+    return { data: true, error: null };
   }
   return { data: null, error: { message: `rpc ${name} is not stubbed` } };
 }

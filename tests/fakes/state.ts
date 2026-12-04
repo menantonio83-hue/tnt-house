@@ -25,6 +25,7 @@ export function currentFetchHandler(): FetchHandler | null {
 export function resetFakes(): void {
   for (const name of Object.keys(tables)) delete tables[name];
   redisData.clear();
+  injectedErrors.length = 0;
   redisDown = false;
   fetchHandler = null;
 }
@@ -44,4 +45,11 @@ export function usageOf(keyId: string, usageDate: string): number {
     (item) => item.key_id === keyId && item.usage_date === usageDate,
   );
   return row ? Number(row.request_count) : 0;
+}
+
+// Make the next matching operation on a table fail with this error.
+export const injectedErrors: { table: string; op: string; error: { message: string; code?: string } }[] = [];
+
+export function failNext(table: string, op: 'select' | 'insert' | 'update', error: { message: string; code?: string }): void {
+  injectedErrors.push({ table, op, error });
 }

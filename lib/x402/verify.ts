@@ -19,9 +19,10 @@
 
 import { createHash, randomUUID } from 'crypto';
 import { Redis } from '@upstash/redis';
+import { USDC_MINT, X402_WALLET } from '@/lib/payment-config';
 
 const FACILITATOR_URL = (process.env.X402_FACILITATOR_URL || 'https://facilitator.payai.network').replace(/\/+$/, '');
-const RECEIVING_WALLET = process.env.X402_WALLET_ADDRESS || '9p5hBDTrFRzyW4VhKMaq96XCtWkRPA9ZaSTnsM9qvtEE';
+const RECEIVING_WALLET = X402_WALLET;
 const NETWORK_CAIP2 = process.env.X402_NETWORK_CAIP2 || 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
 
 const FACILITATOR_FETCH_TIMEOUT_MS = 10_000;
@@ -61,11 +62,12 @@ export interface VerifyResult {
 export interface SettleResult {
   success: boolean;
   transactionHash?: string;
+  payer?: string;
   errorReason?: string;
   timedOut?: boolean;
 }
 
-const USDC_MINT_SOLANA = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const USDC_MINT_SOLANA = USDC_MINT;
 
 async function facilitatorFetch(path: string, init?: RequestInit): Promise<Response> {
   return fetch(`${FACILITATOR_URL}${path}`, {
@@ -265,6 +267,7 @@ export async function settlePayment(
     return {
       success: data.success === true,
       transactionHash: data.transaction ?? data.transactionHash ?? data.txHash,
+      payer: typeof data.payer === 'string' ? data.payer : undefined,
       errorReason: data.errorReason,
     };
   } catch (error) {

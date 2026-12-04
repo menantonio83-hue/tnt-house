@@ -99,10 +99,12 @@ import { waitUntil } from '@vercel/functions';
 import { getDexScreenerData } from '@/lib/helius-client';
 import { getCachedPrice, setCachedPrice } from '@/lib/price-cache';
 
-export const WALLET_ADDRESS = 'Ev6oXBXo6qyoaT5wypJ2Umxch91F7cFvE1SarYLaUn8Z';
-export const MRDT_CA = '8Q22r9qUm4AzFzTpZgaPYMxqq4z5WxE9FVa7X9dsvmBg';
-export const USDC_CA = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+// Addresses now live in lib/payment-config.ts; re-exported under the
+// old names so existing imports keep working.
+import { BILLING_WALLET, MRDT_MINT, USDC_MINT, WRAPPED_SOL_MINT } from '@/lib/payment-config';
+export const WALLET_ADDRESS = BILLING_WALLET;
+export const MRDT_CA = MRDT_MINT;
+export const USDC_CA = USDC_MINT;
 
 export type Currency = 'SOL' | 'MRDT' | 'USDC';
 export type InvoiceKind = 'subscription' | 'topup';

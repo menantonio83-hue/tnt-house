@@ -129,6 +129,7 @@ interface InvoiceResponse {
   pay_amount_formatted: string;
   wallet_address: string;
   label: string;
+  created_at?: string;
 }
 
 interface StatusResponse {
@@ -139,10 +140,16 @@ interface StatusResponse {
 }
 
 const SITE_URL = 'https://tnt-audit.com';
-const VERIFY_TIMEOUT_MS = 15 * 60 * 1000;
-// 5 s matches the server-side per-payment verify throttle (lib/verify-throttle.ts);
-// a throttled poll just returns verified:false and the next tick retries.
-const POLL_INTERVAL_MS = 5000;
+// v8.11: poll for the whole invoice lifetime (server TTL is 45 min,
+// lib/billing-pricing.ts PENDING_INVOICE_TTL_MINUTES) instead of 15 min:
+// every 5 s for the first 2 minutes, then every 20 s. A 429 from the
+// server throttle (lib/verify-throttle.ts) is respected via retry_after.
+// Closing the page is fine: the server-side reconciler
+// (app/api/v1/admin/reconcile-payments) credits the payment anyway.
+const INVOICE_LIFETIME_MS = 46 * 60 * 1000;
+const FAST_POLL_MS = 5000;
+const FAST_PHASE_MS = 2 * 60 * 1000;
+const SLOW_POLL_MS = 20000;
 // Real, traced timing divergence from app/page.js's equivalent flow
 // (not a guess): there, openWalletInAppBrowser is immediately followed
 // by `await runAuditAndSave(...)` — a genuinely slow async operation —
@@ -158,6 +165,12 @@ const POLL_INTERVAL_MS = 5000;
 // against the pending navigation.
 const PRE_POLL_DELAY_MS = 2000;
 
+// Version 8.11 — app/risk-api/BillingPanel.tsx
+//
+// v8.11: polls for the whole invoice lifetime (5 s for 2 min, then 20 s,
+// honours 429 retry_after) and tells the user the payment is confirmed
+// automatically even if they close the page (t.billingAutoConfirmNote).
+//
 // Version 8.10 — app/risk-api/BillingPanel.tsx
 //
 // v8.10: Solflare's link switched from an undocumented
@@ -264,12 +277,12 @@ export default function BillingPanel() {
   const [successResult, setSuccessResult] = useState<any>(null);
   const [verifyAttempts, setVerifyAttempts] = useState(0);
 
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startedAtRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
+      if (pollRef.current) clearTimeout(pollRef.current);
     };
   }, []);
 
@@ -362,10 +375,19 @@ export default function BillingPanel() {
   };
 
   const startPolling = (paymentId: string) => {
-    if (pollRef.current) clearInterval(pollRef.current);
+    if (pollRef.current) clearTimeout(pollRef.current);
+    const createdAtMs = invoice?.created_at ? new Date(invoice.created_at).getTime() : startedAtRef.current;
+    const deadline = (Number.isFinite(createdAtMs) ? createdAtMs : startedAtRef.current) + INVOICE_LIFETIME_MS;
+
+    const schedule = (minDelayMs = 0) => {
+      const elapsed = Date.now() - startedAtRef.current;
+      const delay = Math.max(elapsed < FAST_PHASE_MS ? FAST_POLL_MS : SLOW_POLL_MS, minDelayMs);
+      pollRef.current = setTimeout(attempt, delay);
+    };
 
     const attempt = async () => {
       setVerifyAttempts((n) => n + 1);
+      let retryAfterMs = 0;
       try {
         const res = await fetch('/api/v1/billing/verify-payment', {
           method: 'POST',
@@ -373,30 +395,31 @@ export default function BillingPanel() {
           body: JSON.stringify({ payment_id: paymentId, api_key: apiKey.trim() }),
         });
         const data = await res.json();
+        if (res.status === 429 && Number(data?.retry_after) > 0) {
+          retryAfterMs = Number(data.retry_after) * 1000;
+        }
         if (data.verified) {
-          if (pollRef.current) clearInterval(pollRef.current);
           setSuccessResult(data);
           setStep('success');
           return;
         }
-        if (data.expired) {
-          if (pollRef.current) clearInterval(pollRef.current);
-          setErrorMsg(data.reason || 'This invoice expired before payment was detected. Please create a new one.');
+        if (data.expired || data.partial) {
+          setErrorMsg(data.reason || t.billingNotDetectedYet);
           setStep('error');
           return;
         }
       } catch {
         // transient network error during polling — next tick retries
       }
-      if (Date.now() - startedAtRef.current > VERIFY_TIMEOUT_MS) {
-        if (pollRef.current) clearInterval(pollRef.current);
-        setErrorMsg('Payment not detected within 15 minutes. If you paid, contact us in Telegram with your tx signature.');
+      if (Date.now() > deadline) {
+        setErrorMsg(t.billingNotDetectedYet);
         setStep('error');
+        return;
       }
+      schedule(retryAfterMs);
     };
 
     attempt();
-    pollRef.current = setInterval(attempt, POLL_INTERVAL_MS);
   };
 
   const reset = () => {
@@ -657,6 +680,7 @@ export default function BillingPanel() {
           <Loader2 className="animate-spin mx-auto text-purple-400" size={28} />
           <div className="text-sm text-purple-300">{t.verifyingText}</div>
           <div className="text-[11px] text-slate-500">{t.verifyingAttemptPrefix} {verifyAttempts} {t.verifyingAttemptSuffix}</div>
+          <div className="text-[11px] text-emerald-300/80">{t.billingAutoConfirmNote}</div>
         </div>
       )}
 
