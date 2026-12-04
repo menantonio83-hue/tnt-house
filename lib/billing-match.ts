@@ -5,45 +5,57 @@
 // same function runs in the user's verify poll and in the cron, so both
 // always reach the same answer.
 //
+// HOW A TRANSFER IS MATCHED TO AN INVOICE (strongest first)
+//   1. REFERENCE: the transfer's account keys contain the invoice's Solana
+//      Pay reference (a random public key made per invoice). Sure binding;
+//      any amount is accepted as a receipt, receipts are summed (invoice
+//      currency), and the invoice is credited when the sum reaches the
+//      accepted range.
+//   2. EXACT salted amount: every invoice has a unique random tail.
+//   3. RANGE: amount inside the accepted range of exactly one free invoice.
+//      A transfer inside the accepted range of MORE THAN ONE free invoice
+//      is ambiguous unless it can be told apart by a previous receipt from
+//      the same payer; if not -> alert, nothing is credited.
+//   (Same-payer top-ups of a 'partial' invoice are a secondary rule, see
+//   below.)
+//
 // AMOUNT RULES (expected = the invoice's salted pay_amount)
+//   All comparisons are in the INVOICE CURRENCY. The SOL / MRDT amount was
+//   fixed at invoice creation (resolveBaseAmount at the live rate of that
+//   moment, stored as pay_amount) and the credit is the invoice's fixed
+//   usd_amount, so later price moves cannot change a match. The same holds
+//   for 7-day partial top-ups: the running total is in invoice currency.
 //   underpay tolerance  f = clamp( max(1%, $0.50 / usd_amount), 1%..10% )
-//     The fixed part covers exchanges that take a flat withdrawal fee.
-//     It is a USD value turned into a fraction through the invoice's own
-//     usd_amount, so it works the same for SOL, USDC and MRDT:
+//     The fixed part covers exchanges that take a flat withdrawal fee. It
+//     is turned into a fraction through the invoice's own usd_amount:
 //       $5 invoice  -> 10% (cap)    $10 -> 5%    $45 -> 1.1%
 //   exact    received equals expected to the currency's smallest unit
 //   within   expected*(1-f) <= received <= expected*1.5  -> CREDIT
 //   partial  50% of expected <= received < expected*(1-f) -> recorded,
-//            never credits by itself (see top-ups below)
-//   review   5%..50% of expected, or more than 1.5x      -> needs_review
-//            (money arrived; the owner decides, nothing is credited)
-//   dust     below 5% of expected                         -> ignored
-//   Overpay: a credit with received > expected*1.02 records the extra
-//   (overpaid) so the owner can refund it or give credit. No auto refund.
+//            never credits by itself
+//   review   more than 1.5x expected                      -> needs_review
+//   Credits below the exact amount are counted (underpaid_credited /
+//   underpaid_usd in the reconcile summary) so systematic short-paying is
+//   visible. Overpay is written to the ledger columns above +0.1%; the
+//   owner is alerted only above max(2%, $1) (see billing-reconcile).
 //
-// COLLISIONS: the tolerance is far wider than the salt step, so one
-// transfer can fit several pending invoices of the same currency.
-//   - exact matches first, then the smallest relative difference, then the
-//     invoice created closest before the transfer;
-//   - one invoice gets at most one transfer, one signature pays at most
-//     one invoice;
-//   - a NON-exact transfer whose two best invoices are within 0.2% of each
-//     other is AMBIGUOUS: not credited, the owner is alerted instead.
-//   Signatures already stored in the database are removed before this
-//   runs, and the DB unique index on tx_signature is the final guard.
+// WHAT NEVER BECOMES needs_review (it is only logged): a transfer from our
+// own / configured addresses, below max(50% of the invoice, $1), on an
+// invoice that already has its one alert, or with no invoice window around
+// it. Only USDC, SOL (native) and MRDT are ever read as payments.
 //
-// PARTIAL TOP-UPS: an invoice in status 'partial' has receipts (signature,
-// payer, amount). A later transfer from the SAME payer within the window is
-// added to the receipts; when the sum reaches the 'within' range the
-// invoice is confirmed. A partial alone never activates anything.
-//
-// LEFTOVERS: a transfer nobody claimed, inside exactly one invoice's
-// window and at least 5% of its amount, becomes needs_review on that
-// invoice. Inside several windows -> ambiguous alert. Inside none -> ignored.
+// PARTIAL TOP-UPS (secondary rule, no reference on the transfer): an invoice
+// in status 'partial' has receipts (signature, payer owner wallet, amount).
+// A later transfer from the SAME payer within the window is added up, unless
+// that payer is "shared" (its receipts belong to more than one key — an
+// exchange hot wallet or a shared wallet). Shared payers need a reference
+// or the exact amount. A partial alone never activates anything.
 //
 // TIME: a transfer can only pay an invoice created before it (10 s clock
 // buffer) and at most LATE_PAYMENT_WINDOW_HOURS after (72 h). Partial
 // invoices keep collecting top-ups for PARTIAL_TOPUP_WINDOW_HOURS (7 days).
+// Signatures already stored in the database are removed before this runs
+// and the DB unique index on tx_signature is the final guard.
 
 import type { Currency } from '@/lib/billing-pricing';
 
@@ -51,10 +63,12 @@ export const UNDERPAY_TOLERANCE_FRACTION = 0.01; // 1%
 export const UNDERPAY_FIXED_USD = 0.5;
 export const UNDERPAY_MAX_FRACTION = 0.1; // never forgive more than 10%
 export const OVERPAY_MAX_FACTOR = 1.5;
-export const OVERPAY_NOTICE_FRACTION = 0.02; // record + alert above +2%
+export const OVERPAY_LEDGER_FRACTION = 0.001; // write to the ledger above +0.1%
+export const OVERPAY_ALERT_FRACTION = 0.02; // alert only above max(2%, $1)
+export const OVERPAY_ALERT_MIN_USD = 1;
+export const REVIEW_MIN_USD = 1;
 export const PARTIAL_MIN_FRACTION = 0.5;
 export const DUST_FRACTION = 0.05;
-export const AMBIGUITY_MARGIN = 0.002; // 0.2% of expected
 export const LATE_PAYMENT_WINDOW_HOURS = 72;
 export const PARTIAL_TOPUP_WINDOW_HOURS = 168;
 export const CLOCK_BUFFER_SECONDS = 10;
@@ -72,7 +86,8 @@ export interface IncomingTransfer {
   timestamp: number; // unix seconds
   currency: Currency;
   amount: number; // whole units (USDC, SOL, MRDT), summed per transaction
-  sender: string | null;
+  sender: string | null; // payer = wallet OWNER (never a token account)
+  accountKeys?: string[]; // every account in the transaction (for reference matching)
 }
 
 export interface OpenInvoice {
@@ -82,12 +97,22 @@ export interface OpenInvoice {
   usd_amount?: number;
   created_at: string;
   status?: string;
+  key_id?: string;
+  reference?: string | null;
 }
 
 export interface ReceiptLite {
   invoiceId: string;
   payer: string | null;
   amount: number;
+  kind?: string; // 'partial' | 'review' | 'payment'
+}
+
+export interface MatchOptions {
+  // Payers whose receipts belong to several keys: payer alone is no proof.
+  sharedPayers?: Set<string>;
+  // Senders never flagged for review (our own wallets, configured list).
+  excludedSenders?: string[];
 }
 
 export type AssignmentAction = 'confirm' | 'partial' | 'review';
@@ -99,8 +124,9 @@ export interface Assignment {
   total: number; // this transfer plus earlier receipts from the same payer
   sender: string | null;
   action: AssignmentAction;
-  amountClass: 'exact' | 'within' | 'topup' | 'partial' | 'review';
-  overpaid: number; // currency units over expected, 0 if not worth recording
+  amountClass: 'exact' | 'within' | 'topup' | 'reference' | 'partial' | 'review';
+  overpaid: number; // currency units over expected (ledger), 0 if none
+  shortfall: number; // currency units below expected on a credit, 0 if none
 }
 
 export interface Ambiguous {
@@ -111,7 +137,8 @@ export interface Ambiguous {
 export interface MatchResult {
   assignments: Assignment[];
   ambiguous: Ambiguous[];
-  ignored: IncomingTransfer[];
+  ignored: IncomingTransfer[]; // no invoice window around it
+  logged: { transfer: IncomingTransfer; reason: string }[]; // filtered, log only
 }
 
 export function underpayFraction(usdAmount?: number): number {
@@ -146,7 +173,28 @@ export function classifyAmount(
 }
 
 export function overpaidAmount(total: number, expected: number): number {
-  return total > expected * (1 + OVERPAY_NOTICE_FRACTION) ? total - expected : 0;
+  return total > expected * (1 + OVERPAY_LEDGER_FRACTION) ? total - expected : 0;
+}
+
+export function shortfallAmount(total: number, expected: number): number {
+  return total < expected * (1 - OVERPAY_LEDGER_FRACTION) ? expected - total : 0;
+}
+
+// USD value of an overpay, through the invoice's own rate (usd/pay_amount).
+export function overpaidUsdOf(overpaid: number, expected: number, usdAmount: number | undefined): number {
+  return usdAmount && expected > 0 ? (overpaid / expected) * usdAmount : 0;
+}
+
+export function shouldAlertOverpay(overpaid: number, expected: number, usdAmount: number | undefined): boolean {
+  if (overpaid <= 0) return false;
+  const usd = overpaidUsdOf(overpaid, expected, usdAmount);
+  const threshold = Math.max(OVERPAY_ALERT_FRACTION * (usdAmount ?? 0), OVERPAY_ALERT_MIN_USD);
+  return usd > threshold;
+}
+
+// $1 expressed in the invoice currency.
+function oneUsdIn(inv: OpenInvoice): number {
+  return inv.usd_amount && inv.usd_amount > 0 ? (inv.pay_amount / inv.usd_amount) * REVIEW_MIN_USD : 0;
 }
 
 function invoiceSeconds(invoice: OpenInvoice): number {
@@ -184,200 +232,234 @@ function round(value: number, currency: Currency): number {
   return Math.round(value * scale) / scale;
 }
 
+function byTime(a: IncomingTransfer, b: IncomingTransfer): number {
+  return a.timestamp - b.timestamp || (a.signature < b.signature ? -1 : a.signature > b.signature ? 1 : 0);
+}
+
 export function assignTransfers(
   invoices: OpenInvoice[],
   transfers: IncomingTransfer[],
   receipts: ReceiptLite[] = [],
+  options: MatchOptions = {},
 ): MatchResult {
+  const sharedPayers = options.sharedPayers ?? new Set<string>();
+  const excluded = new Set(options.excludedSenders ?? []);
   const assignments: Assignment[] = [];
   const usedInvoices = new Set<string>();
   const usedSignatures = new Set<string>();
+  const ordered = [...transfers].sort(byTime);
 
-  // ---- 1. top-ups: same payer adds to a partial invoice ----
-  for (const inv of invoices.filter((i) => i.status === 'partial')) {
-    const mine = receipts.filter((r) => r.invoiceId === inv.id && r.payer);
-    const payers = [...new Set(mine.map((r) => r.payer as string))];
+  const confirmAssignment = (
+    inv: OpenInvoice,
+    t: IncomingTransfer,
+    total: number,
+    amountClass: Assignment['amountClass'],
+  ): Assignment => ({
+    invoiceId: inv.id,
+    signature: t.signature,
+    received: t.amount,
+    total,
+    sender: t.sender,
+    action: 'confirm',
+    amountClass,
+    overpaid: overpaidAmount(total, inv.pay_amount),
+    shortfall: shortfallAmount(total, inv.pay_amount),
+  });
+  const plain = (
+    inv: OpenInvoice,
+    t: IncomingTransfer,
+    total: number,
+    action: AssignmentAction,
+  ): Assignment => ({
+    invoiceId: inv.id,
+    signature: t.signature,
+    received: t.amount,
+    total,
+    sender: t.sender,
+    action,
+    amountClass: action === 'partial' ? 'partial' : 'review',
+    overpaid: 0,
+    shortfall: 0,
+  });
+
+  // ---- 0. REFERENCE: sure binding, receipts are summed ----
+  for (const inv of invoices) {
+    if (!inv.reference) continue;
+    const refTransfers = ordered.filter(
+      (t) =>
+        !usedSignatures.has(t.signature) &&
+        t.currency === inv.currency &&
+        t.accountKeys?.includes(inv.reference as string) &&
+        inTimeWindow(t, inv),
+    );
+    if (refTransfers.length === 0) continue;
+    let sum =
+      inv.status === 'partial'
+        ? receipts
+            .filter((r) => r.invoiceId === inv.id && (r.kind === undefined || r.kind === 'partial'))
+            .reduce((acc, r) => acc + r.amount, 0)
+        : 0;
+    for (const t of refTransfers) {
+      if (usedInvoices.has(inv.id) && assignments.some((a) => a.invoiceId === inv.id && a.action !== 'partial')) break;
+      sum = round(sum + t.amount, inv.currency);
+      usedSignatures.add(t.signature);
+      const cls = classifyAmount(sum, inv.pay_amount, inv.currency, inv.usd_amount);
+      if (cls === 'exact' || cls === 'within') {
+        assignments.push(confirmAssignment(inv, t, sum, 'reference'));
+      } else if (sum > inv.pay_amount * OVERPAY_MAX_FACTOR) {
+        assignments.push(plain(inv, t, sum, 'review'));
+      } else {
+        assignments.push(plain(inv, t, sum, 'partial'));
+      }
+      usedInvoices.add(inv.id);
+    }
+  }
+
+  // ---- 1. secondary: same payer tops up a partial invoice ----
+  for (const inv of invoices.filter((i) => i.status === 'partial' && !usedInvoices.has(i.id))) {
+    const mine = receipts.filter(
+      (r) => r.invoiceId === inv.id && r.payer && (r.kind === undefined || r.kind === 'partial'),
+    );
+    const payers = [...new Set(mine.map((r) => r.payer as string))].filter((p) => !sharedPayers.has(p));
     for (const payer of payers) {
       let sum = mine.filter((r) => r.payer === payer).reduce((acc, r) => acc + r.amount, 0);
-      const candidates = transfers
-        .filter(
-          (t) =>
-            !usedSignatures.has(t.signature) &&
-            t.currency === inv.currency &&
-            t.sender === payer &&
-            inTimeWindow(t, inv),
-        )
-        .sort((a, b) => a.timestamp - b.timestamp || (a.signature < b.signature ? -1 : 1));
+      const candidates = ordered.filter(
+        (t) =>
+          !usedSignatures.has(t.signature) &&
+          t.currency === inv.currency &&
+          t.sender === payer &&
+          inTimeWindow(t, inv),
+      );
       for (const t of candidates) {
-        if (usedInvoices.has(inv.id)) break;
+        if (assignments.some((a) => a.invoiceId === inv.id && a.action !== 'partial')) break;
         sum = round(sum + t.amount, inv.currency);
         usedSignatures.add(t.signature);
         const cls = classifyAmount(sum, inv.pay_amount, inv.currency, inv.usd_amount);
-        const base = { invoiceId: inv.id, signature: t.signature, received: t.amount, total: sum, sender: t.sender };
         if (cls === 'exact' || cls === 'within') {
-          usedInvoices.add(inv.id);
-          assignments.push({
-            ...base,
-            action: 'confirm',
-            amountClass: 'topup',
-            overpaid: overpaidAmount(sum, inv.pay_amount),
-          });
-        } else if (cls === 'review') {
-          usedInvoices.add(inv.id);
-          assignments.push({ ...base, action: 'review', amountClass: 'review', overpaid: 0 });
+          assignments.push(confirmAssignment(inv, t, sum, 'topup'));
+        } else if (sum > inv.pay_amount * OVERPAY_MAX_FACTOR) {
+          assignments.push(plain(inv, t, sum, 'review'));
         } else {
-          assignments.push({ ...base, action: 'partial', amountClass: 'partial', overpaid: 0 });
+          assignments.push(plain(inv, t, sum, 'partial'));
         }
       }
     }
-    // A partial invoice only ever takes same-payer top-ups.
+    // A partial invoice never takes a stranger's amount-matched transfer.
     usedInvoices.add(inv.id);
   }
 
-  // ---- 2. normal pairs for pending / expired / needs_review invoices ----
   const open = invoices.filter((i) => i.status !== 'partial');
-  const full: Pair[] = [];
-  const partial: Pair[] = [];
-  for (const invoice of open) {
-    for (const transfer of transfers) {
-      if (usedSignatures.has(transfer.signature)) continue;
-      if (transfer.currency !== invoice.currency) continue;
-      if (!inTimeWindow(transfer, invoice)) continue;
-      const amountClass = classifyAmount(transfer.amount, invoice.pay_amount, invoice.currency, invoice.usd_amount);
-      if (amountClass === 'review' || amountClass === 'dust') continue;
-      const pair: Pair = {
-        invoice,
-        transfer,
-        amountClass,
-        relDelta: Math.abs(transfer.amount - invoice.pay_amount) / invoice.pay_amount,
-        lag: transfer.timestamp - invoiceSeconds(invoice),
-      };
-      (amountClass === 'partial' ? partial : full).push(pair);
+  const isFree = (inv: OpenInvoice) => !usedInvoices.has(inv.id);
+  const classOf = (t: IncomingTransfer, inv: OpenInvoice) =>
+    classifyAmount(t.amount, inv.pay_amount, inv.currency, inv.usd_amount);
+  const windowOf = (t: IncomingTransfer, inv: OpenInvoice) => t.currency === inv.currency && inTimeWindow(t, inv);
+
+  // ---- 2. EXACT salted amount ----
+  const exactPairs: { inv: OpenInvoice; t: IncomingTransfer; lag: number }[] = [];
+  for (const inv of open) {
+    for (const t of ordered) {
+      if (usedSignatures.has(t.signature) || !windowOf(t, inv)) continue;
+      if (classOf(t, inv) === 'exact') exactPairs.push({ inv, t, lag: t.timestamp - invoiceSeconds(inv) });
+    }
+  }
+  // Closest created-before-the-transfer wins an exact tie (an old expired
+  // invoice can share its amount with a newer pending one).
+  exactPairs.sort((x, y) => x.lag - y.lag || (x.inv.id < y.inv.id ? -1 : 1));
+  for (const { inv, t } of exactPairs) {
+    if (!isFree(inv) || usedSignatures.has(t.signature)) continue;
+    usedInvoices.add(inv.id);
+    usedSignatures.add(t.signature);
+    assignments.push(confirmAssignment(inv, t, t.amount, 'exact'));
+  }
+
+  // ---- 3. RANGE: exactly one free invoice, or told apart by payer ----
+  const forcedAmbiguous = new Map<string, string[]>();
+  for (const t of ordered) {
+    if (usedSignatures.has(t.signature)) continue;
+    const candidates = open.filter((inv) => isFree(inv) && windowOf(t, inv) && classOf(t, inv) === 'within');
+    if (candidates.length === 0) continue;
+    let chosen: OpenInvoice | null = null;
+    if (candidates.length === 1) {
+      chosen = candidates[0];
+    } else if (t.sender && !sharedPayers.has(t.sender)) {
+      const bound = candidates.filter((inv) =>
+        receipts.some((r) => r.invoiceId === inv.id && r.payer === t.sender),
+      );
+      if (bound.length === 1) chosen = bound[0];
+    }
+    if (chosen) {
+      usedInvoices.add(chosen.id);
+      usedSignatures.add(t.signature);
+      assignments.push(confirmAssignment(chosen, t, t.amount, 'within'));
+    } else {
+      forcedAmbiguous.set(t.signature, candidates.map((c) => c.id));
     }
   }
 
-  // Exact matches are decided first: an exact payer must never lose to a
-  // fee-shortened transfer, and an invoice they claim is out of the game.
-  const exactPairs = full.filter((p) => p.amountClass === 'exact').sort(comparePairs);
-  for (const pair of exactPairs) {
-    if (usedInvoices.has(pair.invoice.id) || usedSignatures.has(pair.transfer.signature)) continue;
-    usedInvoices.add(pair.invoice.id);
-    usedSignatures.add(pair.transfer.signature);
-    assignments.push({
-      invoiceId: pair.invoice.id,
-      signature: pair.transfer.signature,
-      received: pair.transfer.amount,
-      total: pair.transfer.amount,
-      sender: pair.transfer.sender,
-      action: 'confirm',
-      amountClass: 'exact',
-      overpaid: 0,
-    });
-  }
-
-  // Ambiguity among what is left: a non-exact transfer that fits two
-  // still-free invoices almost equally is not guessed.
-  const nonExact = full.filter(
-    (p) =>
-      p.amountClass !== 'exact' && !usedInvoices.has(p.invoice.id) && !usedSignatures.has(p.transfer.signature),
-  );
-  const ambiguousCandidates = new Map<string, string[]>();
-  const byTransfer = new Map<string, Pair[]>();
-  for (const p of nonExact) byTransfer.set(p.transfer.signature, [...(byTransfer.get(p.transfer.signature) ?? []), p]);
-  for (const [sig, pairs] of byTransfer) {
-    if (pairs.length < 2) continue;
-    const sorted = [...pairs].sort(comparePairs);
-    if (sorted[1].relDelta - sorted[0].relDelta < AMBIGUITY_MARGIN) {
-      ambiguousCandidates.set(sig, pairs.map((p) => p.invoice.id));
+  // ---- 4. partial amounts, only when there is no doubt ----
+  const partialPairs: { inv: OpenInvoice; t: IncomingTransfer }[] = [];
+  for (const inv of open) {
+    if (!isFree(inv)) continue;
+    for (const t of ordered) {
+      if (usedSignatures.has(t.signature) || forcedAmbiguous.has(t.signature) || !windowOf(t, inv)) continue;
+      if (classOf(t, inv) === 'partial') partialPairs.push({ inv, t });
     }
   }
-  const usable = nonExact.filter((p) => !ambiguousCandidates.has(p.transfer.signature));
-
-  usable.sort(comparePairs);
-  for (const pair of usable) {
-    if (usedInvoices.has(pair.invoice.id) || usedSignatures.has(pair.transfer.signature)) continue;
-    usedInvoices.add(pair.invoice.id);
-    usedSignatures.add(pair.transfer.signature);
-    assignments.push({
-      invoiceId: pair.invoice.id,
-      signature: pair.transfer.signature,
-      received: pair.transfer.amount,
-      total: pair.transfer.amount,
-      sender: pair.transfer.sender,
-      action: 'confirm',
-      amountClass: 'within',
-      overpaid: overpaidAmount(pair.transfer.amount, pair.invoice.pay_amount),
-    });
-  }
-
-  // ---- 3. partial payments, only when there is no doubt ----
-  const remaining = partial.filter(
-    (p) =>
-      !usedInvoices.has(p.invoice.id) &&
-      !usedSignatures.has(p.transfer.signature) &&
-      !ambiguousCandidates.has(p.transfer.signature),
-  );
   const perTransfer = new Map<string, number>();
   const perInvoice = new Map<string, number>();
-  for (const p of remaining) {
-    perTransfer.set(p.transfer.signature, (perTransfer.get(p.transfer.signature) ?? 0) + 1);
-    perInvoice.set(p.invoice.id, (perInvoice.get(p.invoice.id) ?? 0) + 1);
+  for (const p of partialPairs) {
+    perTransfer.set(p.t.signature, (perTransfer.get(p.t.signature) ?? 0) + 1);
+    perInvoice.set(p.inv.id, (perInvoice.get(p.inv.id) ?? 0) + 1);
   }
-  for (const p of [...remaining].sort(comparePairs)) {
-    if (perTransfer.get(p.transfer.signature) !== 1 || perInvoice.get(p.invoice.id) !== 1) continue;
-    usedInvoices.add(p.invoice.id);
-    usedSignatures.add(p.transfer.signature);
-    assignments.push({
-      invoiceId: p.invoice.id,
-      signature: p.transfer.signature,
-      received: p.transfer.amount,
-      total: p.transfer.amount,
-      sender: p.transfer.sender,
-      action: 'partial',
-      amountClass: 'partial',
-      overpaid: 0,
-    });
+  for (const { inv, t } of partialPairs) {
+    if (perTransfer.get(t.signature) !== 1 || perInvoice.get(inv.id) !== 1) continue;
+    usedInvoices.add(inv.id);
+    usedSignatures.add(t.signature);
+    assignments.push(plain(inv, t, t.amount, 'partial'));
   }
 
-  // ---- 4. leftovers: never silently ignore real money ----
+  // ---- 5. leftovers: flagged only with strong filters, else logged ----
   const ambiguous: Ambiguous[] = [];
   const ignored: IncomingTransfer[] = [];
-  // Snapshot: several unclaimed transfers may land on the same invoice.
+  const logged: { transfer: IncomingTransfer; reason: string }[] = [];
   const claimedInvoices = new Set(usedInvoices);
-  for (const transfer of transfers) {
-    if (usedSignatures.has(transfer.signature)) continue;
-    const forced = ambiguousCandidates.get(transfer.signature);
+  const flaggedInvoices = new Set<string>();
+  for (const t of ordered) {
+    if (usedSignatures.has(t.signature)) continue;
+    const forced = forcedAmbiguous.get(t.signature);
     if (forced) {
-      ambiguous.push({ transfer, candidates: forced });
+      ambiguous.push({ transfer: t, candidates: forced });
       continue;
     }
-    const candidates = open.filter(
+    const inWindow = open.filter((inv) => !claimedInvoices.has(inv.id) && windowOf(t, inv));
+    if (inWindow.length === 0) {
+      ignored.push(t);
+      continue;
+    }
+    if (t.sender && excluded.has(t.sender)) {
+      logged.push({ transfer: t, reason: 'sender is one of our own / configured addresses' });
+      continue;
+    }
+    const eligible = inWindow.filter(
       (inv) =>
-        !claimedInvoices.has(inv.id) &&
-        inv.currency === transfer.currency &&
-        inTimeWindow(transfer, inv) &&
-        transfer.amount >= inv.pay_amount * DUST_FRACTION,
+        inv.status !== 'needs_review' &&
+        !flaggedInvoices.has(inv.id) &&
+        t.amount >= Math.max(inv.pay_amount * PARTIAL_MIN_FRACTION, oneUsdIn(inv)),
     );
-    if (candidates.length === 0) {
-      ignored.push(transfer);
-    } else if (candidates.length === 1) {
-      usedSignatures.add(transfer.signature);
-      assignments.push({
-        invoiceId: candidates[0].id,
-        signature: transfer.signature,
-        received: transfer.amount,
-        total: transfer.amount,
-        sender: transfer.sender,
-        action: 'review',
-        amountClass: 'review',
-        overpaid: 0,
-      });
+    if (eligible.length === 0) {
+      logged.push({ transfer: t, reason: 'below max(50% of invoice, $1), or invoice already flagged' });
+      continue;
+    }
+    if (eligible.length === 1) {
+      flaggedInvoices.add(eligible[0].id);
+      usedSignatures.add(t.signature);
+      assignments.push(plain(eligible[0], t, t.amount, 'review'));
     } else {
-      ambiguous.push({ transfer, candidates: candidates.map((c) => c.id) });
+      ambiguous.push({ transfer: t, candidates: eligible.map((c) => c.id) });
     }
   }
 
-  return { assignments, ambiguous, ignored };
+  return { assignments, ambiguous, ignored, logged };
 }
 
 export function maskAddress(address: string | null | undefined): string {

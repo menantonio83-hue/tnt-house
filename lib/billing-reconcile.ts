@@ -1,3 +1,9 @@
+// Version 3.0 — lib/billing-reconcile.ts
+//
+// v3.0: Solana Pay reference matching, shared-payer guard, needs_review
+// filters (own wallets, floor max(50%, $1), one alert per invoice, rest is
+// logged), overpay alert only above max(2%, $1), underpay statistics.
+//
 // Version 2.0 — lib/billing-reconcile.ts
 //
 // Finds payments for API invoices (risk_api_payments) and handles them.
@@ -23,7 +29,7 @@
 // Without the 2026-12-04 migration the state changes fail soft: the alert
 // is still sent and nothing is credited.
 
-import { BILLING_WALLET } from '@/lib/payment-config';
+import { BILLING_WALLET, EXCLUDED_SENDERS } from '@/lib/payment-config';
 import { PENDING_INVOICE_TTL_MINUTES, formatPayAmount } from '@/lib/billing-pricing';
 import {
   assignTransfers,
@@ -31,7 +37,9 @@ import {
   CLOCK_BUFFER_SECONDS,
   LATE_PAYMENT_WINDOW_HOURS,
   maskAddress,
+  overpaidUsdOf,
   PARTIAL_TOPUP_WINDOW_HOURS,
+  shouldAlertOverpay,
   type Assignment,
   type IncomingTransfer,
   type OpenInvoice,
@@ -44,6 +52,7 @@ import {
   listOpenInvoices,
   listPendingOlderThan,
   listReceipts,
+  listReceiptsByPayers,
   listRecentSiteOrderAmounts,
   markInvoiceState,
   recordConfirmedAmounts,
@@ -55,7 +64,7 @@ import {
 import { notifyOwner } from '@/lib/owner-notify';
 
 export type InvoiceOutcome =
-  | { status: 'confirmed'; signature: string; confirm: ConfirmPaymentResult; amountClass: Assignment['amountClass']; overpaid: number }
+  | { status: 'confirmed'; signature: string; confirm: ConfirmPaymentResult; amountClass: Assignment['amountClass']; overpaid: number; shortfall: number }
   | { status: 'confirm_failed'; signature: string; confirm: ConfirmPaymentResult }
   | { status: 'partial'; signature: string; total: number; recorded: boolean }
   | { status: 'needs_review'; signature: string; reason: string; recorded: boolean }
@@ -72,10 +81,14 @@ export interface ReconcileSummary {
   transfers_seen: number;
   confirmed: number;
   overpaid: number;
+  underpaid_credited: number; // credited below the exact amount (tolerance used)
+  underpaid_usd: number; // total USD shortfall of those credits
+  reference_matched: number; // credited through the Solana Pay reference
   partial: number;
   needs_review: number;
   ambiguous: number;
   ignored_transfers: number;
+  logged_only: number; // filtered transfers, logged but not alerted
   expired: number;
   closed_for_good: number;
 }
@@ -109,6 +122,8 @@ function toOpen(inv: PaymentRecord): OpenInvoice {
     usd_amount: Number(inv.usd_amount),
     created_at: inv.created_at,
     status: inv.status,
+    key_id: inv.key_id,
+    reference: inv.reference ?? null,
   };
 }
 
@@ -125,10 +140,14 @@ export async function reconcileInvoices(
     transfers_seen: 0,
     confirmed: 0,
     overpaid: 0,
+    underpaid_credited: 0,
+    underpaid_usd: 0,
+    reference_matched: 0,
     partial: 0,
     needs_review: 0,
     ambiguous: 0,
     ignored_transfers: 0,
+    logged_only: 0,
     expired: 0,
     closed_for_good: 0,
   };
@@ -173,13 +192,32 @@ export async function reconcileInvoices(
     const siteAmounts = new Set(siteOrders.map((o) => siteKey(o.currency, o.pay_amount)));
     const fresh = scan.transfers.filter((t) => !used.has(t.signature) && !siteAmounts.has(siteKey(t.currency, t.amount)));
 
-    const receipts = await listReceipts(open.filter((i) => i.status === 'partial').map((i) => i.id));
+    const receipts = await listReceipts(
+      open.filter((i) => i.status === 'partial' || i.status === 'needs_review').map((i) => i.id),
+    );
+    // A payer wallet whose receipts belong to more than one key is shared
+    // (exchange hot wallet, shared wallet): payer alone proves nothing.
+    const payers = [...new Set(receipts.map((r) => r.payer).filter((p): p is string => !!p))];
+    const keysByPayer = new Map<string, Set<string>>();
+    for (const r of await listReceiptsByPayers(payers)) {
+      if (!r.payer || !r.key_id) continue;
+      keysByPayer.set(r.payer, (keysByPayer.get(r.payer) ?? new Set()).add(String(r.key_id)));
+    }
+    const sharedPayers = new Set([...keysByPayer].filter(([, keys]) => keys.size > 1).map(([payer]) => payer));
+
     const result = assignTransfers(
       open.map(toOpen),
       fresh,
-      receipts.map((r) => ({ invoiceId: r.payment_id, payer: r.payer, amount: Number(r.amount) })),
+      receipts.map((r) => ({ invoiceId: r.payment_id, payer: r.payer, amount: Number(r.amount), kind: r.kind })),
+      { sharedPayers, excludedSenders: EXCLUDED_SENDERS },
     );
     summary.ignored_transfers = result.ignored.length;
+    summary.logged_only = result.logged.length;
+    for (const l of result.logged) {
+      console.warn(
+        `[reconcile-payments] logged only: ${l.transfer.amount} ${l.transfer.currency} tx ${l.transfer.signature.slice(0, 8)}..${l.transfer.signature.slice(-4)} from ${maskAddress(l.transfer.sender)} — ${l.reason}`,
+      );
+    }
     const byInvoice = new Map<string, Assignment[]>();
     for (const a of result.assignments) byInvoice.set(a.invoiceId, [...(byInvoice.get(a.invoiceId) ?? []), a]);
 
@@ -195,7 +233,15 @@ export async function reconcileInvoices(
           const outcome = await applyAssignment(current, a);
           last = outcome;
           if (outcome.status === 'confirmed') summary.confirmed += 1;
-          if (outcome.status === 'confirmed' && outcome.overpaid > 0) summary.overpaid += 1;
+          if (outcome.status === 'confirmed') {
+            if (outcome.overpaid > 0) summary.overpaid += 1;
+            if (outcome.amountClass === 'reference') summary.reference_matched += 1;
+            if (outcome.shortfall > 0) {
+              summary.underpaid_credited += 1;
+              summary.underpaid_usd =
+                Math.round((summary.underpaid_usd + overpaidUsdOf(outcome.shortfall, Number(inv.pay_amount), Number(inv.usd_amount))) * 1e6) / 1e6;
+            }
+          }
           if (outcome.status === 'partial') {
             summary.partial += 1;
             if (outcome.recorded) current = { ...current, status: 'partial' };
@@ -271,6 +317,7 @@ async function applyAssignment(inv: PaymentRecord, a: Assignment): Promise<Invoi
   const tx = `tx ${a.signature.slice(0, 8)}..${a.signature.slice(-4)} from ${maskAddress(a.sender)}`;
   const receiptBase = {
     payment_id: inv.id,
+    key_id: inv.key_id,
     tx_signature: a.signature,
     payer: a.sender,
     currency: inv.currency,
@@ -308,7 +355,7 @@ async function applyAssignment(inv: PaymentRecord, a: Assignment): Promise<Invoi
         lines: [
           who,
           `expected ${describe(inv)}`,
-          `received ${a.received} ${inv.currency} (outside the accepted range: 5%–50% or over 1.5x of the invoice)`,
+          `received ${a.received} ${inv.currency} (more than 1.5x the invoice, or not attributable to a better match)`,
           tx,
           'Nothing was credited. Refund it, or credit it by hand.',
           recorded ? '' : 'Receipt NOT stored (apply the 2026-12-04 migration).',
@@ -341,7 +388,7 @@ async function applyAssignment(inv: PaymentRecord, a: Assignment): Promise<Invoi
     return { status: 'confirm_failed', signature: a.signature, confirm };
   }
 
-  const overpaidUsd = a.overpaid > 0 ? (a.overpaid / Number(inv.pay_amount)) * Number(inv.usd_amount) : 0;
+  const overpaidUsd = overpaidUsdOf(a.overpaid, Number(inv.pay_amount), Number(inv.usd_amount));
   await recordReceipt({ ...receiptBase, kind: 'payment' });
   await recordConfirmedAmounts(inv.id, a.total, a.overpaid, overpaidUsd);
 
@@ -358,7 +405,8 @@ async function applyAssignment(inv: PaymentRecord, a: Assignment): Promise<Invoi
     },
     dedupe('confirmed'),
   );
-  if (a.overpaid > 0) {
+  // Recorded in the ledger above +0.1%; alerted only above max(2%, $1).
+  if (shouldAlertOverpay(a.overpaid, Number(inv.pay_amount), Number(inv.usd_amount))) {
     await notifyOwner(
       {
         title: '💸 Overpaid — credited, extra not refunded',
@@ -373,7 +421,7 @@ async function applyAssignment(inv: PaymentRecord, a: Assignment): Promise<Invoi
       dedupe('overpaid'),
     );
   }
-  return { status: 'confirmed', signature: a.signature, confirm, amountClass: a.amountClass, overpaid: a.overpaid };
+  return { status: 'confirmed', signature: a.signature, confirm, amountClass: a.amountClass, overpaid: a.overpaid, shortfall: a.shortfall };
 }
 
 // Re-exported so callers can reason about a single amount without a run.

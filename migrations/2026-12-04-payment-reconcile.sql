@@ -1,4 +1,4 @@
--- Version 2.0 — migrations/2026-12-04-payment-reconcile.sql
+-- Version 3.0 — migrations/2026-12-04-payment-reconcile.sql
 --
 -- NOT APPLIED. Run in the Supabase SQL editor of project
 -- pjtvjslcffuulsqxerpx only after a backup and the owner's OK.
@@ -9,7 +9,14 @@
 --     (overpay amounts are only alerted, not stored);
 --   - partial and needs_review transfers are alerted in Telegram (once per
 --     transfer) but not stored, and nothing is credited;
---   - x402 payments are not stored (warning in logs).
+--   - x402 payments are not stored (warning in logs);
+--   - without risk_api_payments.reference, invoices get no Solana Pay
+--     reference: matching falls back to exact salted amount / range, and
+--     the invoice response has reference = null (solana_pay_url is still
+--     given, just without &reference=);
+--   - without risk_api_payment_receipts.key_id the shared-payer guard has
+--     no data (every payer then counts as not shared).
+--   Apply this file BEFORE deploying the code for the reference to work.
 
 -- (1) risk_api_payments: new statuses 'partial' and 'needs_review', plus
 --     the amount really received and any overpay.
@@ -17,6 +24,14 @@ alter table public.risk_api_payments
   add column if not exists received_amount numeric,   -- in the invoice currency
   add column if not exists overpaid_amount numeric,   -- in the invoice currency
   add column if not exists overpaid_usd    numeric;   -- same, in USD
+
+-- Solana Pay reference: a random public key per invoice, shown in the
+-- transfer URL / QR; the reconciler matches a payment by finding it among
+-- the transaction's account keys. Old invoices keep null.
+alter table public.risk_api_payments
+  add column if not exists reference text;
+create unique index if not exists risk_api_payments_reference_uidx
+  on public.risk_api_payments (reference) where reference is not null;
 
 -- Look first at what exists:
 --   select conname, pg_get_constraintdef(oid) from pg_constraint
@@ -69,6 +84,13 @@ create unique index if not exists risk_api_payment_receipts_sig_uniq
   on public.risk_api_payment_receipts (tx_signature);
 create index if not exists risk_api_payment_receipts_payment_idx
   on public.risk_api_payment_receipts (payment_id);
+
+-- Which key the receipt belongs to (a payer wallet used for several keys is
+-- "shared" and cannot bind a top-up by itself).
+alter table public.risk_api_payment_receipts
+  add column if not exists key_id uuid;
+create index if not exists risk_api_payment_receipts_payer_idx
+  on public.risk_api_payment_receipts (payer);
 
 alter table public.risk_api_payment_receipts enable row level security;
 revoke all on public.risk_api_payment_receipts from anon, authenticated;

@@ -130,6 +130,11 @@ interface InvoiceResponse {
   wallet_address: string;
   label: string;
   created_at?: string;
+  // Solana Pay: a link whose wallet adds the invoice reference, so the
+  // payment is matched to this invoice for sure. reference is null until
+  // the database migration is applied.
+  reference?: string | null;
+  solana_pay_url?: string;
 }
 
 interface StatusResponse {
@@ -363,7 +368,8 @@ export default function BillingPanel() {
       '/pay?amount=' + encodeURIComponent(invoice.pay_amount) +
       '&method=' + encodeURIComponent(invoice.currency) +
       '&label=' + encodeURIComponent(invoice.label) +
-      '&wallet=' + encodeURIComponent(wallet);
+      '&wallet=' + encodeURIComponent(wallet) +
+      (invoice.reference ? '&reference=' + encodeURIComponent(invoice.reference) : '');
 
     openWalletInAppBrowser(payUrl, wallet);
     setStep('verifying');
@@ -667,6 +673,21 @@ export default function BillingPanel() {
                 <CopyButton text={String(invoice.pay_amount_formatted)} label={t.copyLabel} />
               </div>
             </div>
+
+            {invoice.solana_pay_url && invoice.reference && (
+              <div className="space-y-2">
+                <div className="text-[10px] text-slate-500">Solana Pay</div>
+                <div className="flex items-center gap-2 bg-black border border-purple-500/30 rounded px-3 py-2">
+                  <a
+                    href={invoice.solana_pay_url}
+                    className="text-[11px] text-purple-300 underline flex-1 truncate"
+                  >
+                    Solana Pay ↗
+                  </a>
+                  <CopyButton text={invoice.solana_pay_url} label={t.copyLabel} />
+                </div>
+              </div>
+            )}
 
             <p className="text-[10px] text-slate-500 leading-relaxed">
               {t.manualPayNote}

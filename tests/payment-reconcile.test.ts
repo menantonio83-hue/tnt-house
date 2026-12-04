@@ -3,7 +3,8 @@ import { NextRequest } from 'next/server';
 import { assignTransfers, classifyAmount, underpayFraction, type IncomingTransfer, type OpenInvoice } from '@/lib/billing-match';
 import { reconcileInvoices } from '@/lib/billing-reconcile';
 import { verifyPaymentForKeyId } from '@/lib/billing-actions';
-import { BILLING_WALLET, USDC_MINT } from '@/lib/payment-config';
+import { createInvoiceForKey } from '@/lib/billing-actions';
+import { BILLING_WALLET, EXCLUDED_SENDERS, USDC_MINT, X402_WALLET } from '@/lib/payment-config';
 import { creditOf, failNext, rows, setFetchHandler } from './fakes/state';
 
 const NOW_S = Math.floor(Date.parse('2026-10-30T12:00:00.000Z') / 1000);
@@ -17,10 +18,19 @@ function seedKey(id = 'key-1') {
   rows('api_keys').push({ id, tier: 'free', credit_balance_usd: 0, revoked: false });
 }
 
-function seedInvoice(id: string, payAmount: number, status: string, secondsAgo: number, usd = 5, currency = 'USDC') {
+function seedInvoice(
+  id: string,
+  payAmount: number,
+  status: string,
+  secondsAgo: number,
+  usd = 5,
+  currency = 'USDC',
+  extra: Record<string, unknown> = {},
+) {
   rows('risk_api_payments').push({
+    ...extra,
     id,
-    key_id: 'key-1',
+    key_id: (extra.key_id as string) ?? 'key-1',
     kind: 'topup',
     currency,
     usd_amount: usd,
@@ -36,15 +46,21 @@ function usdcTx(
   signature: string,
   amount: number,
   secondsAgo: number,
-  opts: { to?: string; feePayer?: string; from?: string } = {},
+  opts: { to?: string; feePayer?: string; from?: string; reference?: string; mint?: string } = {},
 ) {
   return {
+    ...(opts.reference
+      ? {
+          // Helius lists every instruction account, the Solana Pay reference included.
+          instructions: [{ accounts: ['SrcTokenAcct', 'DstTokenAcct', opts.from ?? SENDER, opts.reference] }],
+        }
+      : {}),
     signature,
     timestamp: NOW_S - secondsAgo,
     transactionError: null,
     feePayer: opts.feePayer ?? opts.from ?? SENDER,
     tokenTransfers: [
-      { mint: USDC_MINT, toUserAccount: opts.to ?? BILLING_WALLET, fromUserAccount: opts.from ?? SENDER, tokenAmount: amount },
+      { mint: opts.mint ?? USDC_MINT, toUserAccount: opts.to ?? BILLING_WALLET, fromUserAccount: opts.from ?? SENDER, tokenAmount: amount },
     ],
     nativeTransfers: [],
   };
@@ -274,7 +290,7 @@ describe('tolerance with a fixed part', () => {
     expect(byId.A.tx_signature).toBe('sig-short');
   });
 
-  it('a fee-shortened transfer that fits two invoices equally is ambiguous: alert, no credit', async () => {
+  it('a transfer inside the accepted range of two invoices is ambiguous: alert, no credit', async () => {
     seedKey();
     seedInvoice('A', 10.003, 'pending', 700, 10);
     seedInvoice('B', 10.007, 'pending', 600, 10);
@@ -335,12 +351,15 @@ describe('needs_review (outside every range)', () => {
     expect(telegram.filter((m) => m.includes('needs review'))).toHaveLength(1);
   });
 
-  it('under 50% (but not dust) -> needs_review', async () => {
+  it('under 50% of the invoice is only logged, never needs_review', async () => {
     seedKey();
     seedInvoice('inv-1', 10.000117, 'pending', 600, 10);
     helius(() => [usdcTx('sig-low', 3, 300)]);
     const { summary } = await reconcileInvoices({ actOnHours: 24 });
-    expect(summary.needs_review).toBe(1);
+    expect(summary.needs_review).toBe(0);
+    expect(summary.logged_only).toBe(1);
+    expect(rows('risk_api_payments')[0].status).toBe('pending');
+    expect(telegram.filter((m) => m.includes('needs review'))).toHaveLength(0);
   });
 
   it('dust and transfers outside every invoice window are ignored, not flagged', async () => {
@@ -349,7 +368,8 @@ describe('needs_review (outside every range)', () => {
     helius(() => [usdcTx('sig-dust', 0.01, 300), usdcTx('sig-before', 40, 3600)]);
     const { summary } = await reconcileInvoices({ actOnHours: 24 });
     expect(summary.needs_review).toBe(0);
-    expect(summary.ignored_transfers).toBe(1); // the pre-invoice transfer is not even scanned
+    expect(summary.logged_only).toBe(1); // dust: logged only
+    expect(summary.ignored_transfers).toBe(0); // the pre-invoice transfer is not even scanned
     expect(rows('risk_api_payment_receipts')).toHaveLength(0);
   });
 
@@ -534,5 +554,281 @@ describe('reconcile endpoint', () => {
     expect(ok.status).toBe(200);
     expect((await ok.json()).confirmed).toBe(1);
     delete process.env.CRON_SECRET;
+  });
+});
+
+// ---------------------------------------------------------------------
+// Second review: reference binding, ambiguity, review filters, thresholds
+// ---------------------------------------------------------------------
+const REF_A = 'RefAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+const REF_B = 'RefBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+const OTHER = 'OtherPayer111111111111111111111111111111111';
+
+function inv(id: string, pay: number, secondsAgo: number, extra: Partial<OpenInvoice> = {}): OpenInvoice {
+  return { id, currency: 'USDC', pay_amount: pay, usd_amount: 10, created_at: iso(secondsAgo), status: 'pending', ...extra };
+}
+function tr(signature: string, amount: number, extra: Partial<IncomingTransfer> = {}): IncomingTransfer {
+  return { signature, amount, currency: 'USDC', timestamp: NOW_S - 100, sender: SENDER, ...extra };
+}
+
+describe('Solana Pay reference binding', () => {
+  it('reference wins over amount: it pays ITS invoice even when the amount fits two others', () => {
+    const invoices = [inv('A', 10.003, 700, { reference: REF_A }), inv('B', 10.007, 600, { reference: REF_B })];
+    const r = assignTransfers(invoices, [tr('s1', 9.6, { accountKeys: ['x', REF_B] })]);
+    expect(r.ambiguous).toHaveLength(0);
+    expect(r.assignments).toHaveLength(1);
+    expect(r.assignments[0]).toMatchObject({ invoiceId: 'B', amountClass: 'reference', action: 'confirm' });
+  });
+
+  it('reference wins even over an exact amount of another invoice', () => {
+    const invoices = [inv('A', 10.003, 700, { reference: REF_A }), inv('B', 10.007, 600, { reference: REF_B })];
+    // amount equals B exactly, but the transaction carries A's reference
+    const r = assignTransfers(invoices, [tr('s1', 10.007, { accountKeys: [REF_A] })]);
+    expect(r.assignments).toHaveLength(1);
+    expect(r.assignments[0]).toMatchObject({ invoiceId: 'A', amountClass: 'reference' });
+  });
+
+  it('an unknown reference is ignored; matching falls back to the exact amount', () => {
+    const invoices = [inv('A', 10.003, 700, { reference: REF_A })];
+    const r = assignTransfers(invoices, [tr('s1', 10.003, { accountKeys: ['SomeOtherReference'] })]);
+    expect(r.assignments[0]).toMatchObject({ invoiceId: 'A', amountClass: 'exact' });
+  });
+
+  it('end to end: partial amounts with the reference add up across DIFFERENT payers, credit once', async () => {
+    seedKey();
+    seedInvoice('inv-1', 10.000117, 'pending', 3600, 10, 'USDC', { reference: REF_A });
+    let txs = [usdcTx('sig-1', 7, 3000, { reference: REF_A })];
+    helius(() => txs);
+    await reconcileInvoices({ actOnHours: 24 });
+    expect(rows('risk_api_payments')[0].status).toBe('partial');
+    expect(creditOf('key-1')).toBe(0);
+
+    txs = [usdcTx('sig-1', 7, 3000, { reference: REF_A }), usdcTx('sig-2', 3, 600, { reference: REF_A, from: OTHER })];
+    const second = await reconcileInvoices({ actOnHours: 72 });
+    expect(second.summary.confirmed).toBe(1);
+    expect(second.summary.reference_matched).toBe(1);
+    expect(creditOf('key-1')).toBe(10);
+    expect(rows('risk_api_payments')[0].received_amount).toBe(10);
+  });
+
+  it('an invoice without a reference (old row / missing column) still works by exact amount', async () => {
+    seedKey();
+    seedInvoice('inv-1', 5.004321, 'pending', 600);
+    helius(() => [usdcTx('sig-exact', 5.004321, 300)]);
+    const { summary } = await reconcileInvoices({ actOnHours: 24 });
+    expect(summary.confirmed).toBe(1);
+    expect(summary.reference_matched).toBe(0);
+  });
+
+  it('createInvoiceForKey returns a reference and a Solana Pay URL carrying it', async () => {
+    const key = { id: 'key-1', tier: 'free', credit_balance_usd: 0, revoked: false } as never;
+    rows('api_keys').push({ id: 'key-1', tier: 'free', credit_balance_usd: 0, revoked: false });
+    helius(() => []);
+    const res = await createInvoiceForKey(key, { kind: 'topup', currency: 'USDC', usd_amount: 5 });
+    expect(res.status).toBe(200);
+    const body = res.body as Record<string, unknown>;
+    expect(typeof body.reference).toBe('string');
+    expect(String(body.solana_pay_url)).toContain(`&reference=${body.reference}`);
+    expect(String(body.solana_pay_url)).toContain('spl-token=' + USDC_MINT);
+    expect(rows('risk_api_payments')[0].reference).toBe(body.reference);
+  });
+
+  it('without the reference column the invoice is still created (reference null)', async () => {
+    const key = { id: 'key-1', tier: 'free', credit_balance_usd: 0, revoked: false } as never;
+    rows('api_keys').push({ id: 'key-1', tier: 'free', credit_balance_usd: 0, revoked: false });
+    helius(() => []);
+    failNext('risk_api_payments', 'insert', { message: 'column "reference" of relation "risk_api_payments" does not exist', code: '42703' });
+    const res = await createInvoiceForKey(key, { kind: 'topup', currency: 'USDC', usd_amount: 5 });
+    expect(res.status).toBe(200);
+    const body = res.body as Record<string, unknown>;
+    expect(body.reference).toBeNull();
+    expect(String(body.solana_pay_url)).not.toContain('reference=');
+    expect(rows('risk_api_payments')).toHaveLength(1);
+  });
+});
+
+describe('shared payers need a reference or the exact amount', () => {
+  const partialInv = inv('P', 10.000117, 3600, { status: 'partial', key_id: 'key-1' });
+  const receipt = [{ invoiceId: 'P', payer: SENDER, amount: 7, kind: 'partial' }];
+
+  it('not shared: the same payer completes the partial (secondary rule)', () => {
+    const r = assignTransfers([partialInv], [tr('rest', 3)], receipt);
+    expect(r.assignments[0]).toMatchObject({ invoiceId: 'P', action: 'confirm', amountClass: 'topup', total: 10 });
+  });
+
+  it('shared: the same payer wallet alone does NOT bind the top-up', () => {
+    const r = assignTransfers([partialInv], [tr('rest', 3)], receipt, { sharedPayers: new Set([SENDER]) });
+    expect(r.assignments).toHaveLength(0);
+  });
+
+  it('shared payer + reference still binds', () => {
+    const withRef = { ...partialInv, reference: REF_A };
+    const r = assignTransfers([withRef], [tr('rest', 3, { accountKeys: [REF_A] })], receipt, { sharedPayers: new Set([SENDER]) });
+    expect(r.assignments[0]).toMatchObject({ invoiceId: 'P', action: 'confirm', amountClass: 'reference', total: 10 });
+  });
+
+  it('end to end: a payer that paid another key\'s invoice is shared; no top-up without reference', async () => {
+    seedKey();
+    seedInvoice('inv-1', 10.000117, 'partial', 3600, 10);
+    seedInvoice('inv-2', 10.000999, 'confirmed', 7200, 10, 'USDC', { key_id: 'key-2' });
+    rows('risk_api_payment_receipts').push(
+      { payment_id: 'inv-1', key_id: 'key-1', tx_signature: 'sig-part', payer: SENDER, currency: 'USDC', amount: 7, kind: 'partial' },
+      { payment_id: 'inv-2', key_id: 'key-2', tx_signature: 'sig-other-key', payer: SENDER, currency: 'USDC', amount: 10.000999, kind: 'payment' },
+    );
+    helius(() => [usdcTx('sig-rest', 3, 600)]);
+    const { summary } = await reconcileInvoices({ actOnHours: 72 });
+    expect(summary.confirmed).toBe(0);
+    expect(creditOf('key-1')).toBe(0);
+  });
+});
+
+describe('ambiguity (replaces the 0.2% margin)', () => {
+  it('a transfer in the range of two invoices is ambiguous, whatever their spacing', () => {
+    // 9.97 is within tolerance of both 10.003 and 9.6; the old closest-wins rule picked one
+    const r = assignTransfers([inv('A', 10.003, 700), inv('B', 9.6, 600)], [tr('s1', 9.97)]);
+    expect(r.assignments).toHaveLength(0);
+    expect(r.ambiguous).toHaveLength(1);
+    expect(r.ambiguous[0].candidates.sort()).toEqual(['A', 'B']);
+  });
+
+  it('...unless the payer owns an earlier receipt of exactly one of them', () => {
+    const invoices = [inv('A', 10.003, 700), inv('B', 10.007, 600, { status: 'needs_review' })];
+    const receipts = [{ invoiceId: 'B', payer: SENDER, amount: 40, kind: 'review' }];
+    const r = assignTransfers(invoices, [tr('s1', 9.6)], receipts);
+    expect(r.ambiguous).toHaveLength(0);
+    expect(r.assignments[0]).toMatchObject({ invoiceId: 'B', amountClass: 'within' });
+  });
+
+  it('...but not when that payer is shared', () => {
+    const invoices = [inv('A', 10.003, 700), inv('B', 10.007, 600, { status: 'needs_review' })];
+    const receipts = [{ invoiceId: 'B', payer: SENDER, amount: 40, kind: 'review' }];
+    const r = assignTransfers(invoices, [tr('s1', 9.6)], receipts, { sharedPayers: new Set([SENDER]) });
+    expect(r.assignments).toHaveLength(0);
+    expect(r.ambiguous).toHaveLength(1);
+  });
+
+  it('exact salted amount and the reference still disambiguate', () => {
+    const invoices = [inv('A', 10.003, 700, { reference: REF_A }), inv('B', 10.007, 600)];
+    const exact = assignTransfers(invoices, [tr('s1', 10.007)]);
+    expect(exact.assignments[0]).toMatchObject({ invoiceId: 'B', amountClass: 'exact' });
+    const ref = assignTransfers(invoices, [tr('s2', 9.7, { accountKeys: [REF_A] })]);
+    expect(ref.assignments[0]).toMatchObject({ invoiceId: 'A', amountClass: 'reference' });
+  });
+});
+
+describe('needs_review filters', () => {
+  it('our own wallets and the configured list are never flagged; the test payer is not excluded', () => {
+    expect(EXCLUDED_SENDERS).toContain(BILLING_WALLET);
+    expect(EXCLUDED_SENDERS).toContain(X402_WALLET);
+    expect(EXCLUDED_SENDERS.some((a) => a.startsWith('7oqA'))).toBe(false);
+
+    const invoices = [inv('A', 10.000117, 600)];
+    const own = assignTransfers(invoices, [tr('s1', 40, { sender: X402_WALLET })], [], { excludedSenders: EXCLUDED_SENDERS });
+    expect(own.assignments).toHaveLength(0);
+    expect(own.logged).toHaveLength(1);
+    const configured = assignTransfers(invoices, [tr('s2', 40, { sender: 'KnownExchange1111' })], [], { excludedSenders: [...EXCLUDED_SENDERS, 'KnownExchange1111'] });
+    expect(configured.logged).toHaveLength(1);
+    // anyone else (including the owner's test payer) is still reviewed
+    const stranger = assignTransfers(invoices, [tr('s3', 40, { sender: SENDER })], [], { excludedSenders: EXCLUDED_SENDERS });
+    expect(stranger.assignments[0]).toMatchObject({ action: 'review' });
+  });
+
+  it('end to end: x402 wallet paying us 40 USDC is logged only', async () => {
+    seedKey();
+    seedInvoice('inv-1', 10.000117, 'pending', 600, 10);
+    helius(() => [usdcTx('sig-own', 40, 300, { from: X402_WALLET })]);
+    const { summary } = await reconcileInvoices({ actOnHours: 24 });
+    expect(summary.needs_review).toBe(0);
+    expect(summary.logged_only).toBe(1);
+  });
+
+  it('only accepted mints are read: an unknown token is not even a transfer', async () => {
+    seedKey();
+    seedInvoice('inv-1', 10.000117, 'pending', 600, 10);
+    helius(() => [usdcTx('sig-bonk', 40, 300, { mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' })]);
+    const { summary } = await reconcileInvoices({ actOnHours: 24 });
+    expect(summary.transfers_seen).toBe(0);
+    expect(summary.needs_review).toBe(0);
+  });
+
+  it('amount floor is max(50% of invoice, $1)', () => {
+    // tiny invoice: 50% of it is 0.2, but the floor is $1 (= 1.0 USDC here)
+    const small = inv('S', 0.4, 600, { usd_amount: 0.4 }); // floor = max(0.2, 1 USD = 1.0 USDC) = 1.0
+    const below = assignTransfers([small], [tr('s1', 0.9)]); // > 1.5x of 0.4, but under $1
+    expect(below.assignments).toHaveLength(0);
+    expect(below.logged).toHaveLength(1);
+    const above = assignTransfers([small], [tr('s2', 1.2)]);
+    expect(above.assignments[0]).toMatchObject({ action: 'review' });
+  });
+
+  it('one alert per invoice; later normal payment is still allowed', async () => {
+    seedKey();
+    seedInvoice('inv-1', 10.000117, 'pending', 900, 10);
+    let txs = [usdcTx('sig-big-1', 40, 600)];
+    helius(() => txs);
+    await reconcileInvoices({ actOnHours: 24 });
+    txs = [usdcTx('sig-big-1', 40, 600), usdcTx('sig-big-2', 41, 400, { from: OTHER })];
+    const second = await reconcileInvoices({ actOnHours: 24 });
+    expect(second.summary.needs_review).toBe(0);
+    expect(second.summary.logged_only).toBeGreaterThanOrEqual(1);
+    expect(telegram.filter((m) => m.includes('needs review'))).toHaveLength(1);
+
+    txs = [...txs, usdcTx('sig-ok', 10.000117, 100, { from: OTHER })];
+    const third = await reconcileInvoices({ actOnHours: 24 });
+    expect(third.summary.confirmed).toBe(1);
+    expect(creditOf('key-1')).toBe(10);
+  });
+});
+
+describe('overpay alert threshold and underpay statistics', () => {
+  async function overpay(usd: number, pay: number, sent: number) {
+    seedKey();
+    seedInvoice('inv-1', pay, 'pending', 600, usd);
+    helius(() => [usdcTx('sig-o', sent, 300)]);
+    const { summary } = await reconcileInvoices({ actOnHours: 24 });
+    return { summary, text: telegram.join('\n'), row: rows('risk_api_payments')[0] };
+  }
+
+  it('$10 invoice +1.5%: ledger only, no alert', async () => {
+    const r = await overpay(10, 10.000117, 10.15);
+    expect(r.summary.confirmed).toBe(1);
+    expect(Number(r.row.overpaid_amount)).toBeGreaterThan(0.1);
+    expect(r.text).not.toContain('Overpaid');
+  });
+
+  it('$10 invoice +$0.9 (9% but under $1): ledger only, no alert', async () => {
+    const r = await overpay(10, 10.000117, 10.9);
+    expect(Number(r.row.overpaid_amount)).toBeGreaterThan(0.8);
+    expect(r.text).not.toContain('Overpaid');
+  });
+
+  it('$100 invoice +1.5% ($1.5): below max(2%, $1) = $2, no alert', async () => {
+    const r = await overpay(100, 100.000117, 101.5);
+    expect(r.text).not.toContain('Overpaid');
+  });
+
+  it('$100 invoice +$3: alert', async () => {
+    const r = await overpay(100, 100.000117, 103);
+    expect(r.text).toContain('Overpaid');
+  });
+
+  it('systematic underpayments are counted in the summary', async () => {
+    seedKey();
+    seedInvoice('inv-1', 10.000117, 'pending', 600, 10);
+    seedInvoice('inv-2', 10.000999, 'pending', 500, 10);
+    helius(() => [usdcTx('sig-u1', 9.55, 300), usdcTx('sig-u2', 10.000999, 250, { from: OTHER })]);
+    const { summary } = await reconcileInvoices({ actOnHours: 24 });
+    expect(summary.confirmed).toBe(2);
+    expect(summary.underpaid_credited).toBe(1);
+    expect(summary.underpaid_usd).toBeCloseTo(0.450117, 4);
+  });
+});
+
+describe('rate fixed at creation (SOL / MRDT)', () => {
+  it('a SOL invoice is judged only in SOL: a later price move changes nothing', () => {
+    const sol: OpenInvoice = { id: 'S', currency: 'SOL', pay_amount: 0.425917, usd_amount: 45, created_at: iso(600), status: 'pending' };
+    const t = { signature: 's', amount: 0.425917, currency: 'SOL' as const, timestamp: NOW_S - 100, sender: SENDER };
+    // classification takes no price input at all: same SOL amount -> same result
+    expect(assignTransfers([sol], [t]).assignments[0]).toMatchObject({ amountClass: 'exact', received: 0.425917 });
   });
 });

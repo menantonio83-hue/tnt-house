@@ -2,6 +2,7 @@
 //
 // v1.0: owner handoff flow. When a keyed quota/credit refusal reaches an AI agent, the refusal carries owner_message + owner_pay_url. For paid-tier keys or any failure, no handoff is created and the original refusal is returned unchanged. The link carries only a random token; the raw API key never appears in URLs, pages, logs or responses.
 
+import { buildSolanaPayUrl as buildSolanaPayUrlWithRef } from '@/lib/solana-pay';
 import { randomBytes } from 'crypto';
 import { Redis } from '@upstash/redis';
 import { NextResponse } from 'next/server';
@@ -216,12 +217,7 @@ export function tokenMintFor(currency: string): string | null {
 }
 
 export function buildSolanaPayUrl(p: PaymentRecord): string {
-  const mint = tokenMintFor(p.currency);
-  return (
-    `solana:${WALLET_ADDRESS}?amount=${formatPayAmount(p.pay_amount, p.currency)}` +
-    (mint ? `&spl-token=${mint}` : '') +
-    `&label=${encodeURIComponent('TNT House RiskDataApi')}&message=${encodeURIComponent('RiskDataApi call credit top-up')}`
-  );
+  return buildSolanaPayUrlWithRef(p);
 }
 
 export interface HandoffView {

@@ -152,6 +152,9 @@ export interface PaymentRecord {
   tx_signature: string | null;
   created_at: string;
   confirmed_at: string | null;
+  // Solana Pay reference (random public key) — null for invoices made
+  // before migrations/2026-12-04-payment-reconcile.sql.
+  reference?: string | null;
 }
 
 export interface CreateInvoiceResult {
@@ -162,28 +165,50 @@ export interface CreateInvoiceResult {
   collision: boolean;
 }
 
+function isCollisionError(error: { code?: string; message?: string }): boolean {
+  // Postgres unique_violation is SQLSTATE 23505, surfaced by PostgREST as
+  // error.code — checking the message text too as a defensive fallback in
+  // case that field isn't populated for some reason.
+  return (
+    error.code === '23505' ||
+    (typeof error.message === 'string' && error.message.includes('duplicate key value violates unique constraint'))
+  );
+}
+
+function isMissingColumn(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    (typeof error.message === 'string' && /column .*reference.* does not exist|could not find the 'reference' column/i.test(error.message))
+  );
+}
+
+// `reference` (Solana Pay) is stored when the column exists. Before the
+// migration the insert is retried without it and the returned record has
+// no reference, so the caller shows no reference to the payer.
 export async function createPaymentInvoice(
   keyId: string,
   kind: InvoiceKind,
   currency: Currency,
   usdAmount: number,
   payAmount: number,
+  reference?: string,
 ): Promise<CreateInvoiceResult> {
-  const { data, error } = await supabase
+  const base: Record<string, unknown> = { key_id: keyId, kind, currency, usd_amount: usdAmount, pay_amount: payAmount };
+  let result = await supabase
     .from(TABLE)
-    .insert({ key_id: keyId, kind, currency, usd_amount: usdAmount, pay_amount: payAmount })
+    .insert(reference ? { ...base, reference } : base)
     .select()
     .single();
 
+  if (result.error && reference && isMissingColumn(result.error) && !isCollisionError(result.error)) {
+    console.warn('[billing-store] reference column missing — invoice created without a Solana Pay reference');
+    result = await supabase.from(TABLE).insert(base).select().single();
+  }
+
+  const { data, error } = result;
   if (error) {
-    // Postgres unique_violation is SQLSTATE 23505, surfaced by
-    // PostgREST as error.code — checking the message text too as a
-    // defensive fallback in case that field isn't populated for some
-    // reason, since correctly detecting a collision (vs. any other DB
-    // error) is what makes the retry loop in create-invoice safe.
-    const isCollision =
-      error.code === '23505' ||
-      (typeof error.message === 'string' && error.message.includes('duplicate key value violates unique constraint'));
+    const isCollision = isCollisionError(error);
     if (!isCollision) {
       console.error('[billing-store] createPaymentInvoice error:', error.message);
     }
@@ -463,6 +488,7 @@ export type ReceiptKind = 'partial' | 'review' | 'payment';
 
 export interface PaymentReceipt {
   payment_id: string;
+  key_id?: string | null;
   tx_signature: string;
   payer: string | null;
   currency: Currency;
@@ -473,7 +499,13 @@ export interface PaymentReceipt {
 // One row per transfer linked to an invoice. The unique signature makes
 // a repeat harmless. false = could not store (table missing or error).
 export async function recordReceipt(receipt: PaymentReceipt): Promise<boolean> {
-  const { error } = await supabase.from(RECEIPTS_TABLE).insert(receipt);
+  let { error } = await supabase.from(RECEIPTS_TABLE).insert(receipt);
+  if (error && !isMissingRelation(error) && error.code !== '23505' && /key_id/.test(error.message ?? '')) {
+    // Older receipts table without key_id: store without it.
+    const { key_id: _unused, ...withoutKey } = receipt;
+    void _unused;
+    ({ error } = await supabase.from(RECEIPTS_TABLE).insert(withoutKey));
+  }
   if (error) {
     if (error.code === '23505') return true;
     if (isMissingRelation(error)) {
@@ -492,6 +524,18 @@ export async function listReceipts(paymentIds: string[]): Promise<PaymentReceipt
   const { data, error } = await supabase.from(RECEIPTS_TABLE).select('*').in('payment_id', paymentIds);
   if (error) {
     if (!isMissingRelation(error)) console.error('[billing-store] listReceipts error:', error.message);
+    return [];
+  }
+  return (data ?? []) as PaymentReceipt[];
+}
+
+// Every receipt ever stored for these payers — used to spot a payer wallet
+// that serves several keys (exchange hot wallet, shared wallet).
+export async function listReceiptsByPayers(payers: string[]): Promise<PaymentReceipt[]> {
+  if (payers.length === 0) return [];
+  const { data, error } = await supabase.from(RECEIPTS_TABLE).select('*').in('payer', payers);
+  if (error) {
+    if (!isMissingRelation(error)) console.error('[billing-store] listReceiptsByPayers error:', error.message);
     return [];
   }
   return (data ?? []) as PaymentReceipt[];

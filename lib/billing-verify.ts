@@ -216,6 +216,22 @@ export async function fetchIncomingTransfers(wallet: string, sinceSeconds: numbe
   return { transfers, ok: false, reason: 'Too many transactions to scan' };
 }
 
+// Every account the transaction touched, for Solana Pay reference
+// matching: Helius lists them in accountData[] and in each instruction's
+// accounts[] (also inner instructions).
+export function collectAccountKeys(tx: any): string[] {
+  const keys = new Set<string>();
+  const addList = (list: unknown) => {
+    if (Array.isArray(list)) for (const k of list) if (typeof k === 'string') keys.add(k);
+  };
+  for (const d of tx?.accountData ?? []) if (typeof d?.account === 'string') keys.add(d.account);
+  for (const ix of tx?.instructions ?? []) {
+    addList(ix?.accounts);
+    for (const inner of ix?.innerInstructions ?? []) addList(inner?.accounts);
+  }
+  return [...keys];
+}
+
 export function normalizeIncoming(tx: any, wallet: string, sinceSeconds: number): IncomingTransfer[] {
   if (!tx || isFailedTx(tx)) return [];
   if (typeof tx.signature !== 'string' || tx.signature.length === 0) return [];
@@ -243,10 +259,13 @@ export function normalizeIncoming(tx: any, wallet: string, sinceSeconds: number)
     add('SOL', Number(t.amount || 0) / LAMPORTS_PER_SOL, t.fromUserAccount ?? null);
   }
 
+  const accountKeys = collectAccountKeys(tx);
+
   return (Object.keys(sums) as Currency[]).map((currency) => ({
     signature: tx.signature,
     timestamp,
     currency,
+    accountKeys,
     amount: currency === 'USDC' ? Math.round(sums[currency]!.amount * 1e6) / 1e6 : sums[currency]!.amount,
     sender: sums[currency]!.sender,
   }));

@@ -26,3 +26,17 @@ export const MRDT_MINT = '8Q22r9qUm4AzFzTpZgaPYMxqq4z5WxE9FVa7X9dsvmBg';
 export const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
+
+// Addresses whose transfers are never treated as a stranger's payment
+// when the reconciler decides what to flag for review: both our wallets,
+// plus anything listed in the env var PAYMENT_EXCLUDED_ADDRESSES
+// (comma separated, empty by default). Test payers are NOT listed on
+// purpose, so tests with them keep working.
+export const EXCLUDED_SENDERS: string[] = [
+  BILLING_WALLET,
+  X402_WALLET,
+  ...(process.env.PAYMENT_EXCLUDED_ADDRESSES ?? '')
+    .split(',')
+    .map((a) => a.trim())
+    .filter(Boolean),
+];

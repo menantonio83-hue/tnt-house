@@ -84,6 +84,9 @@ function PayInner() {
   // FIX v1.4: which wallet the user picked on the main page — defaults to
   // Phantom for old links that don't have this param yet.
   const wallet = searchParams.get('wallet') || 'Phantom';
+  // Solana Pay reference (public key of the invoice). Added to the transfer
+  // as a read-only account so the payment can be matched to the invoice.
+  const reference = searchParams.get('reference') || '';
 
   // idle -> connecting -> building -> signing -> sent | error
   const [status, setStatus] = useState('idle');
@@ -153,13 +156,31 @@ function PayInner() {
       const connection = new Connection(rpcProxyUrl, 'confirmed');
       const tx = new Transaction();
 
+      // Invalid reference -> ignored (the payment still works by amount).
+      let referenceKey = null;
+      if (reference) {
+        try {
+          referenceKey = new PublicKey(reference);
+        } catch {
+          referenceKey = null;
+        }
+      }
+      const withReference = (ix) => {
+        if (referenceKey) {
+          ix.keys.push({ pubkey: referenceKey, isSigner: false, isWritable: false });
+        }
+        return ix;
+      };
+
       if (method === 'SOL') {
         tx.add(
-          SystemProgram.transfer({
-            fromPubkey: payer,
-            toPubkey: new PublicKey(WALLET_ADDRESS),
-            lamports: Math.round(amount * LAMPORTS_PER_SOL),
-          }),
+          withReference(
+            SystemProgram.transfer({
+              fromPubkey: payer,
+              toPubkey: new PublicKey(WALLET_ADDRESS),
+              lamports: Math.round(amount * LAMPORTS_PER_SOL),
+            }),
+          ),
         );
       } else {
         // SPL token (MRDT or USDC) — decimals read live from the mint,
@@ -186,7 +207,7 @@ function PayInner() {
           );
         }
 
-        tx.add(createTransferInstruction(senderATA, recipientATA, payer, tokenAmount));
+        tx.add(withReference(createTransferInstruction(senderATA, recipientATA, payer, tokenAmount)));
       }
 
       tx.feePayer = payer;

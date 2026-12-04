@@ -546,7 +546,7 @@ function buildServer(apiKey: ApiKeyRecord | null, clientIp: string, userAgent: s
       if (result.status === 200) {
         return jsonResult({
           ...result.body,
-          next_step: `Send exactly pay_amount_formatted (${result.body.currency}) to wallet_address in ONE transaction within 45 minutes, then call check_payment with this payment_id until verified is true.`,
+          next_step: `Send exactly pay_amount_formatted (${result.body.currency}) to wallet_address in ONE transaction within 45 minutes, then call check_payment with this payment_id until verified is true. Preferred: pay with solana_pay_url in a Solana Pay wallet (it carries the invoice reference); a plain transfer of the exact amount also works.`,
         });
       }
       return jsonResult(result.body, true);

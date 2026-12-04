@@ -36,6 +36,7 @@ import { createPaymentInvoice, countPendingInvoicesForKey, getPaymentById } from
 import { reconcileInvoices } from '@/lib/billing-reconcile';
 import { LATE_PAYMENT_WINDOW_HOURS, PARTIAL_TOPUP_WINDOW_HOURS } from '@/lib/billing-match';
 import { notifyOwner } from '@/lib/owner-notify';
+import { buildSolanaPayUrl, newInvoiceReference } from '@/lib/solana-pay';
 
 export interface BillingActionResult {
   status: number;
@@ -110,10 +111,13 @@ export async function createInvoiceForKey(
     // Anti-salt-flood layers 2+3: the DB unique index is the real
     // guarantee; retrying with a fresh salt on a collision is what makes
     // that guarantee invisible to legitimate, non-adversarial traffic.
+    // The amount in `currency` (pay_amount) is fixed NOW, at the live rate
+    // of this moment; matching later compares only in that currency.
+    const reference = newInvoiceReference();
     let payment = null;
     for (let attempt = 0; attempt < MAX_SALT_ATTEMPTS; attempt++) {
       const payAmount = applySalt(base.baseAmount, currency);
-      const result = await createPaymentInvoice(key.id, kind, currency, usdAmount, payAmount);
+      const result = await createPaymentInvoice(key.id, kind, currency, usdAmount, payAmount, reference);
 
       if (result.payment) {
         payment = result.payment;
@@ -162,6 +166,11 @@ export async function createInvoiceForKey(
         usdc_ca: USDC_CA,
         label,
         created_at: payment.created_at,
+        // Solana Pay: scan or open this link and the wallet adds the
+        // reference, so the payment is matched to this invoice for sure.
+        // Null when the database has no reference column yet.
+        reference: payment.reference ?? null,
+        solana_pay_url: buildSolanaPayUrl(payment),
       },
     };
   } catch (error: any) {
