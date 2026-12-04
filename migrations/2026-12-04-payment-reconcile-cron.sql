@@ -36,8 +36,9 @@
 --   select cron.unschedule('tnt-payment-reconcile-10min');
 --   select cron.unschedule('tnt-payment-reconcile-hourly');
 
-create extension if not exists pg_cron;
-create extension if not exists pg_net;
+-- Supabase layout: pg_cron lives in pg_catalog, pg_net in extensions.
+create extension if not exists pg_cron with schema pg_catalog;
+create extension if not exists pg_net with schema extensions;
 
 do $$
 declare

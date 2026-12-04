@@ -832,3 +832,21 @@ describe('rate fixed at creation (SOL / MRDT)', () => {
     expect(assignTransfers([sol], [t]).assignments[0]).toMatchObject({ amountClass: 'exact', received: 0.425917 });
   });
 });
+
+describe('confirm_payment only accepts pending rows', () => {
+  for (const status of ['expired', 'partial', 'needs_review']) {
+    it(`a ${status} invoice is set back to pending before confirm_payment`, async () => {
+      seedKey();
+      seedInvoice('inv-1', 5.004321, status, 3600);
+      if (status !== 'expired') {
+        rows('risk_api_payment_receipts').push({ payment_id: 'inv-1', tx_signature: 'sig-old', payer: SENDER, currency: 'USDC', amount: 3, kind: status === 'partial' ? 'partial' : 'review' });
+      }
+      const amount = status === 'partial' ? 2.004321 : 5.004321;
+      helius(() => [usdcTx('sig-pay', amount, 600)]);
+      const { summary } = await reconcileInvoices({ actOnHours: 72 });
+      expect(summary.confirmed).toBe(1); // the fake RPC, like production, refuses non-pending rows
+      expect(rows('risk_api_payments')[0].status).toBe('confirmed');
+      expect(creditOf('key-1')).toBe(5);
+    });
+  }
+});

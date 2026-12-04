@@ -1,4 +1,4 @@
--- Version 3.0 — migrations/2026-12-04-payment-reconcile.sql
+-- Version 3.1 — migrations/2026-12-04-payment-reconcile.sql
 --
 -- NOT APPLIED. Run in the Supabase SQL editor of project
 -- pjtvjslcffuulsqxerpx only after a backup and the owner's OK.
@@ -58,9 +58,18 @@ end $$;
 
 alter table public.risk_api_payments
   drop constraint if exists risk_api_payments_status_check;
+-- Production (checked 2026-12-04) has NO status check today. The new one is
+-- added NOT VALID: it guards new writes only and cannot fail on old rows.
+-- Optional later, after checking the data:  alter table
+--   public.risk_api_payments validate constraint risk_api_payments_status_check;
 alter table public.risk_api_payments
   add constraint risk_api_payments_status_check
-  check (status in ('pending', 'confirmed', 'expired', 'partial', 'needs_review'));
+  check (status in ('pending', 'confirmed', 'expired', 'partial', 'needs_review')) not valid;
+
+-- One on-chain transfer can confirm only one invoice. Production has no
+-- such index yet (all existing tx_signature values are null).
+create unique index if not exists risk_api_payments_tx_signature_uniq
+  on public.risk_api_payments (tx_signature) where tx_signature is not null;
 
 -- Speeds up the reconciler's "open invoices of the last 72 h" query.
 create index if not exists risk_api_payments_status_created_idx
