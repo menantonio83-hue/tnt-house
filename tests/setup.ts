@@ -6,7 +6,6 @@ process.env.KV_REST_API_TOKEN = 'fake-token';
 process.env.SUPABASE_SERVICE_ROLE_KEY = 'fake-service-role';
 process.env.HELIUS_API_KEY = 'fake-helius';
 process.env.X402_FEE_PAYER = '9p5hBDTrFRzyW4VhKMaq96XCtWkRPA9ZaSTnsM9qvtEE';
-delete process.env.DEMO_PUBLIC_KEY;
 
 vi.mock('@vercel/functions', () => ({
   waitUntil: (task: Promise<unknown> | unknown) => {

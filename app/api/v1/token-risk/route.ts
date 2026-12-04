@@ -1,3 +1,8 @@
+// v1.19: the public shared demo key is removed. A presented key of
+// that type is a normal 401 invalid key, same as any unknown key.
+// The anonymous no-key path, email signup, keyless MCP limits, and
+// x402 are unchanged.
+//
 // v1.18: a keyed call checks the mint before any quota or credit is
 // spent. A missing or invalid Solana address is 400 and costs nothing.
 // A guest who has used the 5 free checks gets 429 and Retry-After,
@@ -8,7 +13,7 @@
 // v1.17: a presented key that is missing from the table, revoked, or
 // mistyped is a 401. It no longer falls through to the anonymous 5/day
 // demo, and it does not spend that quota. No Authorization header at
-// all still gets the anonymous demo. The public demo key is unchanged.
+// all still gets the anonymous demo.
 //
 // Version 1.16 — app/api/v1/token-risk/route.ts
 //
@@ -180,30 +185,12 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { withOwnerHandoff } from '@/lib/owner-handoff';
-import { buildRefusalBody, freeKeyOption, x402Option } from '@/lib/refusal-options';
 import { waitUntil } from '@vercel/functions';
 import { requireApiKey } from '@/lib/api-auth';
 import { enforceRateLimit } from '@/lib/rate-limit';
 import { logApiRequest } from '@/lib/request-logger';
 import { fetchTokenRisk, isValidSolanaMint, toPublicTokenRisk } from '@/lib/token-risk-core';
 import { checkDemoLimit, REST_ANON_DAILY_LIMIT_PER_IP } from '@/lib/demo-limit';
-import { consumeDemoPublicKey, DEMO_TOTAL_LIMIT } from '@/lib/demo-public-key-limit';
-
-// v1.14: one hardcoded, publicly-announced demo API key — a time-boxed
-// growth experiment (Бро + multi-AI consensus, 2026-09-03), NOT a new
-// permanent tier. See lib/demo-public-key-limit.ts's header for the
-// full design. Read from env so the actual secret value never lives in
-// source control — set DEMO_PUBLIC_KEY in Vercel, then that exact
-// string is what gets published/announced publicly.
-const DEMO_PUBLIC_KEY = process.env.DEMO_PUBLIC_KEY;
-
-// The one real api_keys row created for this experiment (owner_label
-// 'PUBLIC_DEMO_EXPERIMENT_2026-09') — exists ONLY so api_request_log
-// rows for demo-public-key calls have real FK-valid attribution for
-// analytics. Never looked up by hash, never touches requireApiKey() or
-// enforceRateLimit() — this key's actual access control is entirely
-// lib/demo-public-key-limit.ts's own Redis-backed logic above.
-const DEMO_PUBLIC_KEY_ID = '4ac70156-e443-4533-a4db-a14a913b3150';
 
 // Background job itself can take up to 60s (same budget as the existing
 // cluster-check feature) — waitUntil() (inside lib/token-risk-core.ts)
@@ -242,41 +229,6 @@ function extractClientIp(request: NextRequest): string {
   return 'unknown';
 }
 
-// Folded into the demo-public-key identity bucket alongside IP — see
-// lib/demo-public-key-limit.ts header for why (spreads the shared 300
-// across many distinct tries instead of one caller claiming a slice).
-function extractUserAgent(request: NextRequest): string {
-  return request.headers.get('user-agent') ?? 'unknown';
-}
-
-// v1.14: shared by every demo-public-key response — success AND every
-// exhaustion reason all carry the same two channels, per explicit
-// product decision: a human reading the JSON body sees `demo.message`,
-// a bot/agent that only reads headers (never the ad-hoc JSON field —
-// see lib/demo-public-key-limit.ts's design note on why headers matter
-// for strict-schema callers) sees the same info in
-// X-RiskApi-Demo-Remaining etc. Both present on every single call, not
-// just the final exhausted one.
-function demoPublicHeaders(remaining: number): Record<string, string> {
-  return {
-    'X-RiskApi-Demo-Remaining': String(remaining),
-    'X-RiskApi-Demo-Total': String(DEMO_TOTAL_LIMIT),
-    'X-RiskApi-Upgrade-Url': 'https://www.tnt-audit.com/api/demo-cta?to=risk-api',
-    'X-RiskApi-X402-Url': 'https://www.tnt-audit.com/api/v1/token-risk/x402',
-  };
-}
-
-function demoPublicField(remaining: number) {
-  return {
-    is_demo_key: true,
-    calls_remaining: remaining,
-    calls_total: DEMO_TOTAL_LIMIT,
-    message: `Public demo key — ${remaining}/${DEMO_TOTAL_LIMIT} left, shared by everyone. Like it? Get your own free key (15/day, no card): https://www.tnt-audit.com/api/demo-cta?to=risk-api`,
-    get_your_own_key: 'https://www.tnt-audit.com/api/demo-cta?to=risk-api',
-    x402: { endpoint: '/api/v1/token-risk/x402', price_usd: 0.02, docs: 'https://www.tnt-audit.com/api/demo-cta?to=x402-docs' },
-  };
-}
-
 export async function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
 }
@@ -309,124 +261,9 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    // v1.14: demo-public-key check FIRST, before requireApiKey() even
-    // runs — this key deliberately never touches the api_keys table at
-    // all, so there is zero risk of it accidentally working against
-    // batch/history/billing/webhooks/admin routes (those never import
-    // or check for it — an unrecognized Bearer token there just fails
-    // their normal requireApiKey() call like any other invalid key,
-    // which is the desired lockout). Only wired into this one
-    // single-mint endpoint, on purpose.
     const rawAuthHeader = request.headers.get('authorization') || '';
     const bearerMatch = rawAuthHeader.match(/^Bearer\s+(.+)$/i);
     const rawBearerToken = bearerMatch ? bearerMatch[1].trim() : null;
-
-    if (DEMO_PUBLIC_KEY && rawBearerToken === DEMO_PUBLIC_KEY) {
-      // v1.14 analytics: tag every logged row in this branch (success
-      // AND every rejection reason — paced/exhausted/error alike) with
-      // the one real api_keys row created for this experiment
-      // (owner_label 'PUBLIC_DEMO_EXPERIMENT_2026-09'). Never used for
-      // auth or rate-limiting (this branch never calls requireApiKey()
-      // or enforceRateLimit() — see lib/demo-public-key-limit.ts for
-      // the actual enforcement), purely so the existing
-      // api_request_log table gives a complete, zero-new-schema
-      // post-mortem: total attempts, success/paced/exhausted counts,
-      // every mint tried, timestamps, response times — just
-      // `select * from api_request_log where key_id = '<this id>'`.
-      keyId = DEMO_PUBLIC_KEY_ID;
-
-      const { searchParams: demoParams } = new URL(request.url);
-      mint = demoParams.get('mint') || demoParams.get('ca');
-
-      if (!mint) {
-        return respond(
-          NextResponse.json(
-            {
-              error: 'Missing required parameter: mint (or ca)',
-              example: 'GET /api/v1/token-risk?mint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-            },
-            { status: 400, headers: CORS_HEADERS },
-          ),
-          { error: 'missing_mint' },
-        );
-      }
-
-      const decision = await consumeDemoPublicKey(extractClientIp(request), extractUserAgent(request));
-
-      if (!decision.allowed) {
-        if (decision.reason === 'paced') {
-          return respond(
-            NextResponse.json(
-              {
-                error: 'Public demo key is busy right now (max 1 request every 3s, shared by everyone) — wait a moment and retry.',
-              },
-              { status: 429, headers: { ...CORS_HEADERS, ...demoPublicHeaders(decision.globalRemaining) } },
-            ),
-            { error: 'demo_public_paced' },
-          );
-        }
-        if (decision.reason === 'identity_exhausted') {
-          return respond(
-            NextResponse.json(
-              buildRefusalBody(
-                'demo_limit_reached',
-                "You've used your 5 free demo calls from this browser/IP. The public demo key is shared — get your own free key for a guaranteed 15/day quota, or use x402 pay-per-call (no key needed).",
-                [freeKeyOption(), x402Option()],
-                { demo: demoPublicField(decision.globalRemaining) },
-              ),
-              { status: 402, headers: { ...CORS_HEADERS, ...demoPublicHeaders(decision.globalRemaining) } },
-            ),
-            { error: 'demo_public_identity_exhausted' },
-          );
-        }
-        if (decision.reason === 'global_exhausted') {
-          return respond(
-            NextResponse.json(
-              buildRefusalBody(
-                'demo_limit_reached',
-                `💀 Public demo is dead — all ${DEMO_TOTAL_LIMIT} calls used. It's not coming back. Get your own free key (15/day, no card): https://www.tnt-audit.com/risk-api`,
-                [freeKeyOption(), x402Option()],
-                { demo: demoPublicField(0) },
-              ),
-              { status: 402, headers: { ...CORS_HEADERS, ...demoPublicHeaders(0) } },
-            ),
-            { error: 'demo_public_global_exhausted' },
-          );
-        }
-        // infra_error — fail closed, same reasoning as the limiter's own file header.
-        return respond(
-          NextResponse.json(
-            { error: 'Demo key temporarily unavailable, try again shortly.' },
-            { status: 503, headers: CORS_HEADERS },
-          ),
-          { error: 'demo_public_infra_error' },
-        );
-      }
-
-      const demoResult = await fetchTokenRisk(mint);
-      const demoHeaders = { ...CORS_HEADERS, ...demoPublicHeaders(decision.globalRemaining) };
-
-      if (!demoResult.ok) {
-        return respond(
-          NextResponse.json(
-            { error: demoResult.error ?? 'Unknown error', ...(demoResult.details ? { details: demoResult.details } : {}) },
-            { status: demoResult.status ?? 502, headers: demoHeaders },
-          ),
-          { error: demoResult.error ?? 'unknown_error' },
-        );
-      }
-
-      return respond(
-        NextResponse.json(
-          {
-            ...toPublicTokenRisk(demoResult),
-            demo: demoPublicField(decision.globalRemaining),
-          },
-          { headers: demoHeaders },
-        ),
-        { safetyScore: demoResult.safety_score, clusterAnalysis: demoResult.cluster_analysis },
-      );
-    }
 
     // 0. Auth first — before spending a single RPC call on an unpaid request.
     const auth = await requireApiKey(request, CORS_HEADERS);

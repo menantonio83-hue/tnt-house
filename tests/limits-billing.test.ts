@@ -291,6 +291,24 @@ it('a bad key is 401 and does not touch the guest counter; a blank Bearer is a g
   expect(demoCount()).toBe(1);
 });
 
+it('a tnt_demo_ key is rejected as an invalid key even if DEMO_PUBLIC_KEY is set', async () => {
+  const previous = process.env.DEMO_PUBLIC_KEY;
+  const demoStyleKey = 'tnt_demo_placeholder_not_a_real_secret';
+  process.env.DEMO_PUBLIC_KEY = demoStyleKey;
+  try {
+    const response = await riskGet(MINT, { authorization: `Bearer ${demoStyleKey}` });
+    expect(response.status).toBe(401);
+    const body = await response.json();
+    expect(body.error).toBe('API key not found or invalid');
+    expect(body.demo).toBeUndefined();
+    expect(body._demo).toBeUndefined();
+    expect(demoCount()).toBe(0);
+  } finally {
+    if (previous === undefined) delete process.env.DEMO_PUBLIC_KEY;
+    else process.env.DEMO_PUBLIC_KEY = previous;
+  }
+});
+
 it('a key with a missing or invalid mint gets 400 and spends nothing', async () => {
   const key = seedKey(1, 3);
   const missing = await riskGet(undefined, { authorization: `Bearer ${key.raw}` });

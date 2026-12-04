@@ -3,7 +3,7 @@
 // v1.1: topUpOption now carries an mcp_tool (create_topup_invoice) and its next_step mentions the MCP tool first (create_topup_invoice then check_payment), followed by the REST fallback. All other options unchanged.
 //
 // Version 1.0 — lib/refusal-options.ts
-// One source of truth for the options[] block attached to every quota/credit refusal, used by lib/rate-limit.ts (REST + MCP keyed), the MCP anonymous refusal and the REST public-demo refusal.
+// One source of truth for the options[] block attached to every quota/credit refusal, used by lib/rate-limit.ts (REST + MCP keyed) and the MCP anonymous refusal.
 
 import { MIN_TOPUP_USD, MAX_TOPUP_USD, SUBSCRIPTION_USD, SUBSCRIPTION_MONTHLY_QUOTA } from '@/lib/billing-pricing';
 
@@ -21,7 +21,7 @@ export interface RefusalOption {
   http?: { method: 'GET' | 'POST'; url: string; body?: Record<string, unknown> };
 }
 
-export type RefusalErrorCode = 'anon_limit_reached' | 'anon_unavailable' | 'free_daily_limit_reached' | 'free_pool_capacity' | 'paid_balance_exceeded' | 'demo_limit_reached';
+export type RefusalErrorCode = 'anon_limit_reached' | 'anon_unavailable' | 'free_daily_limit_reached' | 'free_pool_capacity' | 'paid_balance_exceeded';
 
 export function freeKeyOption(): RefusalOption {
   return {
